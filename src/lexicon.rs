@@ -23,6 +23,58 @@ const COMMON: &str = include_str!("lexicon_common.txt");
 
 type Map = HashMap<Box<str>, Box<[Phone]>>;
 
+/// Compact, sorted flat arena for the embedded common-word lexicon (`COMMON`):
+/// two allocations total instead of ~32,000, looked up by binary search.
+struct CommonTable {
+    entries: Vec<(&'static str, u32, u8)>,
+    phones: Vec<Phone>,
+}
+
+impl CommonTable {
+    fn get(&self, word: &str) -> Option<&[Phone]> {
+        let idx = self.entries.binary_search_by_key(&word, |&(w, _, _)| w).ok()?;
+        let (_, start, len) = self.entries[idx];
+        let s = start as usize;
+        Some(&self.phones[s..s + len as usize])
+    }
+}
+
+fn common_table() -> &'static CommonTable {
+    static TABLE: OnceLock<CommonTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut entries = Vec::with_capacity(16_500);
+        let mut phones = Vec::with_capacity(115_000);
+        for line in COMMON.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(";;;") {
+                continue;
+            }
+            let Some((word, rest)) = line.split_once(' ') else { continue };
+            let start = phones.len() as u32;
+            let mut ok = true;
+            for tok in rest.split_ascii_whitespace() {
+                if let Some(p) = Phone::parse(tok) {
+                    phones.push(p);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            let len = phones.len() - start as usize;
+            if ok && len > 0 && len <= u8::MAX as usize {
+                entries.push((word, start, len as u8));
+            } else {
+                phones.truncate(start as usize);
+            }
+        }
+        // Keep sorted even if lexicon_common.txt is ever edited out of order.
+        if !entries.windows(2).all(|w| w[0].0 < w[1].0) {
+            entries.sort_unstable_by_key(|&(w, _, _)| w);
+        }
+        CommonTable { entries, phones }
+    })
+}
+
 #[derive(Clone)]
 pub struct Lexicon {
     /// Words taught at runtime; they win over everything, including the normalizer's rewrites.
@@ -30,6 +82,8 @@ pub struct Lexicon {
     /// The built-in words: shared by every lexicon, copied only by one that adds to them.
     primary: Arc<Map>,
     secondary: Arc<Map>,
+    /// Whether the static sorted `COMMON` arena backs lookups after `secondary`.
+    use_common: bool,
 }
 
 impl Default for Lexicon {
@@ -99,9 +153,7 @@ impl Lexicon {
         BUILT_IN
             .get_or_init(|| {
                 let mut lex = Lexicon::base();
-                let common = Arc::make_mut(&mut lex.secondary);
-                common.reserve(22_000);
-                load_lines(common, COMMON, false);
+                lex.use_common = true;
                 lex
             })
             .clone()
@@ -128,11 +180,15 @@ impl Lexicon {
             user: Map::new(),
             primary: Arc::new(primary),
             secondary: Arc::new(Map::new()),
+            use_common: false,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.user.len() + self.primary.len() + self.secondary.len()
+        self.user.len()
+            + self.primary.len()
+            + self.secondary.len()
+            + if self.use_common { common_table().entries.len() } else { 0 }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -145,6 +201,7 @@ impl Lexicon {
             .or_else(|| self.primary.get(word))
             .or_else(|| self.secondary.get(word))
             .map(|p| &**p)
+            .or_else(|| self.use_common.then(|| common_table().get(word)).flatten())
     }
 
     /// True for words added with [`Lexicon::add_word`].

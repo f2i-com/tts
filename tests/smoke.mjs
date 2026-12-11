@@ -400,4 +400,51 @@ straight.free();
 amused.free();
 maleBase.free();
 
+// Optional client-CPU voice polish overlay (.ttso)
+{
+  const ovVoice = new TTS("male");
+  assert.equal(ovVoice.hasOverlay(), false);
+  const rawAudio = ovVoice.speak("Testing the optional voice overlay.");
+  const maleOvBytes = fs.readFileSync(path.join(root, "overlays", "male.ttso"));
+  const femaleOvBytes = fs.readFileSync(path.join(root, "overlays", "female.ttso"));
+  assert.equal(ovVoice.loadOverlay(maleOvBytes), "male");
+  assert.equal(ovVoice.loadOverlay(femaleOvBytes), "female");
+  assert.equal(ovVoice.hasOverlay(), true);
+  ovVoice.setOverlayStrength(0.35);
+  const ovAudio = ovVoice.speak("Testing the optional voice overlay.");
+  assert.equal(ovAudio.samples.length, rawAudio.samples.length);
+  assert.ok(ovAudio.samples.every((v) => Number.isFinite(v) && Math.abs(v) <= 1));
+  assert.ok(ovAudio.samples.some((v, i) => Math.abs(v - rawAudio.samples[i]) > 1e-4));
+  const scriptAudio = ovVoice.speakScript("[male] Hello there. [female] Hi back!");
+  assert.ok(scriptAudio.samples.length > 24000);
+  ovVoice.clearOverlay();
+  assert.equal(ovVoice.hasOverlay(), false);
+  const neuralPath = path.join(root, "overlays", "neural.ttsn");
+  if (fs.existsSync(neuralPath)) {
+    const neuralBytes = fs.readFileSync(neuralPath);
+    assert.equal(ovVoice.loadOverlay(neuralBytes), "any");
+    assert.equal(ovVoice.hasOverlay(), true);
+    const nm = ovVoice.speak("Hello there! Isn't this much more natural?");
+    assert.ok(nm.samples.length > 24000, `neural male duration too short: ${nm.duration}`);
+    assert.ok(nm.samples.every((v) => Number.isFinite(v) && Math.abs(v) <= 1));
+    assert.ok(nm.words.length >= 6);
+    ovVoice.configure({ gender: "female" });
+    const nf = ovVoice.speak("Yes, it runs right on CPU.");
+    assert.ok(nf.samples.length > 18000);
+    // Neural laughter & vocal sound effects
+    const nlaugh = ovVoice.sound("laugh", { intensity: 0.7, length: 1.0 });
+    assert.ok(nlaugh.samples.length > 10000 && nlaugh.samples.every((v) => Number.isFinite(v) && Math.abs(v) <= 1));
+    const nsigh = ovVoice.sound("sigh", { durationMs: 1200 });
+    assert.ok(Math.abs(nsigh.duration - 1.2) < 0.2, `neural sigh duration: ${nsigh.duration}`);
+    const ncough = ovVoice.sound("cough");
+    assert.ok(ncough.samples.length > 6000);
+    const ns = ovVoice.speakScript("[male] Hello there. [laugh] [female, laughing] Hi back! [/laughing] [sigh]");
+    assert.ok(ns.samples.length > 48000);
+    ovVoice.clearOverlay();
+    assert.equal(ovVoice.hasOverlay(), false);
+  }
+  assert.throws(() => ovVoice.loadOverlay(new Uint8Array([1, 2, 3, 4])), /overlay/);
+  ovVoice.free();
+}
+
 console.log(`ok: self-contained tts.wasm works (male ${pm.toFixed(0)} Hz, female ${pf.toFixed(0)} Hz, ${m.duration.toFixed(1)} s speech, dialogue ${dialogue.duration.toFixed(1)} s, choir ${choir.duration.toFixed(1)} s)`);

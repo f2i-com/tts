@@ -2,15 +2,23 @@
 
 **TTS** ([tts.computer](https://tts.computer)) is a human voice and singing synthesizer written in pure Rust and compiled to a **single self-contained WebAssembly file (`tts.wasm`)**.
 
-English text, multi-voice dialogue scripts, or musical notes & lyrics go in — 24 kHz audio comes out — computed entirely from a physical model of the human vocal tract. **Zero audio samples, zero neural networks, zero servers, and zero external dependencies.**
+English text, multi-voice dialogue scripts, or musical notes & lyrics go in — 24 kHz audio comes out — computed entirely from a physical model of the human vocal tract (**zero bundled models, zero audio samples, zero servers, and zero external dependencies**). When you want studio-grade neural realism right on the client's CPU, optionally load the **13 MB `neural.ttsn` voice + SFX overlay** at runtime in one line — still 100% pure Rust/WebAssembly, running **~13× faster than real time** in the browser with zero GPU or server calls.
 
-- **Single-file self-contained `tts.wasm`** (~1.7 MB raw, ~590 KB gzipped) — **0 external WASM imports**, with the complete JavaScript `TTS` SDK baked directly inside `tts.wasm` itself (grab it from [GitHub Releases](https://github.com/f2i-com/tts/releases))
-- **~400–500× faster than real time** in the browser; outputs 24 kHz mono PCM or ready-to-save 16-bit WAV
-- **Natural speech realism** (5% male / 6% female blind held-out phoneme error rate — well below human recordings — and 4.05 / 4.06 UTMOS naturalness on unseen held-out speech, 3.91 / 3.97 on CMU Arctic)
+- **Single-file self-contained `tts.wasm`** (~1.88 MB raw, ~643 KB gzipped) — **0 external WASM imports**, **0 bundled weights**, with the complete JavaScript `TTS` SDK baked directly inside `tts.wasm` itself (grab it from [GitHub Releases](https://github.com/f2i-com/tts/releases))
+- **Optional client-CPU neural voice + vocal SFX overlay (`neural.ttsn`, 13.07 MB raw / 11.56 MB gzipped)** — loads in ~10 ms via `voice.loadOverlay(bytes)`, runs at **~12.8× real time** (speech) and **~15.4× real time** (laughter/SFX) on client CPU via WASM SIMD128, reaching **4.35 / 4.32 UTMOS** (female) and **4.29 / 4.28 UTMOS** (male) with **3.4% / 3.5% blind phoneme error rate** and **4.21 / 4.53 SQUIM** — plus an ultra-light **185 KB Bark polish overlay** (`male.ttso` / `female.ttso`)
+- **~400–500× faster than real time** in pure physical vocal-tract mode; outputs 24 kHz mono PCM or ready-to-save 16-bit WAV
 - **Dynamic voice creation & reuse** (`TTS.randomVoice()`, `voice.randomize()`, `voice.registerVoice()`) — lock any parameters, randomize the rest within human anatomy, and reuse the voice across dialogue and song
 - **Multi-voice scripted dialogue & singing** (`voice.speakScript()`, `voice.sing()`, `voice.singChorus()`) — inline speed, pitch, emotion styles, whispers, breaths, solo melodies, and 4-part harmonies
-- **53 vocal sounds, ten of them kinds of laughter** (`[laugh]`, `[giggle]`, `[sigh]`, `[gasp]`, `[cough]`, `[hmm]`, `[uh-huh]`, `[shh]`, `[whistle]` …, or `voice.sound("laugh")`) — performed by the same vocal tract, so every voice laughs, sighs and hums as itself; each for as long as you ask (`[laugh=3s]`), and a voice can laugh *while* it speaks (`[laughing]`, or the `laughter` setting)
-- **200 Hz lip-sync visemes, F0–F3 acoustics, and word/phoneme timings** included with every utterance
+- **53 vocal sounds, ten of them kinds of laughter** (`[laugh]`, `[giggle]`, `[sigh]`, `[gasp]`, `[cough]`, `[hmm]`, `[uh-huh]`, `[shh]`, `[whistle]` …, or `voice.sound("laugh")`) — performed physically by the vocal tract by default, or rendered through **141 voice-matched neural SFX blueprints** when `neural.ttsn` is loaded; each for as long as you ask (`[laugh=3s]`), and a voice can laugh *while* it speaks (`[laughing]`, or the `laughter` setting)
+- **200 Hz lip-sync visemes, F0–F3 acoustics, and word/phoneme timings** included with every utterance — locked 1:1 to exact neural token durations and real SFX audio energy when `neural.ttsn` is loaded
+
+### What's New in v1.4
+
+- **Optional 13 MB Client-CPU Neural Voice + Vocal SFX Overlay (`overlays/neural.ttsn`).** A pure-Rust, zero-dependency neural voice engine (`FastPitch-ConvNeXt` `dim=256` acoustic model with smooth intra-phone pitch/energy glides and 4-layer PostNet + `INT4_g32` QAT `Vocos-24kHz` vocoder + 1024-pt radix-2 iSTFT) running directly inside `tts.wasm` with WASM `simd128` 4-frame batched GEMM. Base `tts.wasm` carries zero weights; drop `neural.ttsn` alongside it and call `voice.loadOverlay(bytes)` to jump to **4.35 / 4.32 UTMOS** (female) and **4.29 / 4.28 UTMOS** (male), **4.21 / 4.53 SQUIM**, and **3.4% / 3.5% blind PER** at **~12.8× real time on CPU**. See [Optional Neural Voice & SFX Overlay](#optional-neural-voice--sfx-overlay-neuralttsn).
+- **Voice-Matched Neural Laughter & Vocal Sound Effects (141 Blueprints).** Embedded inside `neural.ttsn` (~1.3 MB) are 141 multi-take, context-seeded, ASR-gated, active-RMS-calibrated vocal sound blueprints across 46 male / 45 female sounds (laughter, chuckles, giggles, guffaws, sighs, gasps, coughs, yawns, throat clears, shushes, reactions). Long repeatable laughs (`[laugh=3s]`) crossfade-stitch multiple takes in Mel space instead of slow-motion stretching, and `[laughing]` weaves a natural trailing chuckle with balanced loudness.
+- **Exact Neural Lip-Sync & Audio-Driven SFX Mouth Animation.** Replaced stretched physical frames in neural mode with exact neural token-duration 5 ms frames (`120` samples/frame locked across multi-sentence pauses, `[laughing]` chuckles, and multi-cue scripts — **~18 ms mean word-onset accuracy** vs audio CTC) plus real audio/Mel-driven jaw, lip, and voicing animation on every neural laugh burst.
+- **Ultra-Light 185 KB Bark Polish Overlays (`overlays/male.ttso`, `overlays/female.ttso`).** An optional 185 KB client-CPU Bark-band spectral refinement pass for projects that want pure physical vocal-tract speed (~400× RT) with warmer spectral balance (`voice.loadOverlay()` auto-detects `.ttsn` vs `.ttso`, and `voice.setOverlayStrength(0..1)` dials the `.ttso` blend).
+- **Physical Vocal-Tract & Studio Upgrades.** Blocked L1-resident velvet room convolution, mirrored branch-free symmetric FIR in the 2-mass vocal-fold simulator (`folds`), silent-path short-circuiting, automatic syntactic phrasing splits for long comma-less clauses (`>= 13` words), coordinated letter *"A"* handling (*"Plan A"*, *"Option A, B, or C"*), pitch-dependent return-phase softening, WASM `simd128` builds, and a 3-mode voice selector in the demo studio (`Vocal tract (DSP)` / `Bark polish (185 KB)` / `Neural voice + SFX (13 MB CPU)`).
 
 ### What's New in v1.3
 
@@ -103,6 +111,121 @@ fs.writeFileSync("hello.wav", voice.speakWav("Hello from Node!"));
 ```
 
 *(Or without `tts.js` in Node: `const { instance: { exports: w } } = await WebAssembly.instantiate(fs.readFileSync("./tts.wasm"));` and unpack `tts_glue_ptr` / `tts_glue_len` identically to Option 1.)*
+
+---
+
+## Optional Neural Voice & SFX Overlay (`neural.ttsn`)
+
+By default, `tts.wasm` uses **zero model files** and synthesizes everything purely from vocal-tract physics. When you want lifelike neural speech and human laughter/SFX on the client's CPU (no GPU, no server, no external JS dependencies), download **`neural.ttsn`** (**13.07 MB raw / 11.56 MB gzipped**) from [GitHub Releases](https://github.com/f2i-com/tts/releases) (or use `overlays/neural.ttsn` from this repository) and pass its bytes to `voice.loadOverlay(bytes)`.
+
+| Mode | Model Asset | Extra Download | Client-CPU Speed (WASM SIMD128) | Best For |
+|---|---|---:|---:|---|
+| **Vocal tract (DSP)** *(default)* | None | **0 B** | **~400–500× RT** | Instant load, tiny footprint, singing, custom random vocal tracts, whispers |
+| **Bark polish (`.ttso`)** | `male.ttso` / `female.ttso` | **185 KB** each | **~300× RT** | DSP speed & full voice controls with warmer studio spectral balance |
+| **Neural voice + SFX (`.ttsn`)** | **`neural.ttsn`** | **13.07 MB** (11.56 MB gz) | **~12.8× RT** speech / **~15.4× RT** SFX | Lifelike male & female speech + natural laughter, sighs, gasps, coughs & reactions with exact lip-sync |
+
+> **Notes on behavior when `neural.ttsn` is loaded:**
+> - One single file (`neural.ttsn`) covers **both male and female voices** plus **141 neural SFX blueprints** (`laugh`, `chuckle`, `giggle`, `guffaw`, `sigh`, `gasp`, `cough`, `ahem`, `yawn`, `shh`, `hmm`, reactions, etc.).
+> - Pitch (`pitchHz`), speaking rate (`speed`), `expressiveness`, `pauses`, `variation`/`seed`, `volume`, and `laughter` (`[laughing]`, `[chuckling]`, `[giggling]`) all steer the neural voice cleanly.
+> - Whispers (`[whisper]`), singing (`sing` / `singChorus`), and mechanical mouth sounds (`whistle`, `fweet`, `tsk`, `brr`, `raspberry`, `snore`) automatically fall back to the physical vocal-tract synthesizer — so full mixed dialogue scripts work seamlessly.
+> - Call `voice.clearOverlay()` at any time to switch back to pure physical DSP without reloading WASM.
+
+### Setup in the Browser (ES Module)
+
+Place `neural.ttsn` next to `tts.wasm` (or in `./overlays/neural.ttsn`) and load it once into your `TTS` instance:
+
+```js
+import init, { TTS } from "./tts.js";
+
+await init(); // loads ./tts.wasm
+const voice = new TTS("female");
+
+// Fetch and load the 13 MB client-CPU neural voice + SFX model (~10 ms to parse):
+const modelBytes = new Uint8Array(await (await fetch("./overlays/neural.ttsn")).arrayBuffer());
+voice.loadOverlay(modelBytes); // returns "any" (handles both male & female + SFX)
+
+// Natural neural speech with exact 200 Hz lip-sync visemes & word timings:
+await voice.play("Hello! This neural voice runs 100% on your CPU in WebAssembly.");
+
+// Multi-speaker dialogue + neural laughter, gasps, sighs & whispers in one call:
+await voice.playScript(`
+  [female, cheerful] You will never guess what happened at the meeting. [giggle]
+  [deep, calm] [hmm] Go on.
+  [female] The projector fell off the table, [gasp] and everyone kept talking! [laugh]
+  [deep] [chuckle] Of course he did. [sigh=1.2s] Mondays.
+`);
+
+// Switch back to pure physical vocal-tract DSP anytime:
+voice.clearOverlay();
+```
+
+### Setup with Single-File `tts.wasm` Only (Zero `.js` Files)
+
+```html
+<script type="module">
+  const { instance: { exports: w } } = await WebAssembly.instantiateStreaming(fetch("./tts.wasm"));
+  const { TTS } = Function("wasm", new TextDecoder().decode(
+    new Uint8Array(w.memory.buffer, w.tts_glue_ptr(), w.tts_glue_len())
+  ))(w);
+
+  const voice = new TTS("female");
+  const model = await fetch("./neural.ttsn").then(r => r.arrayBuffer());
+  voice.loadOverlay(model);
+
+  await voice.play("Lifelike neural speech and laughter, straight from two static files! [chuckle]");
+</script>
+```
+
+### Setup in Node.js / Bun / Deno
+
+```js
+import fs from "node:fs";
+import { initSync, TTS } from "./pkg/tts.js";
+
+initSync(fs.readFileSync("./pkg/tts.wasm"));
+
+const voice = new TTS("female");
+voice.loadOverlay(fs.readFileSync("./overlays/neural.ttsn"));
+
+fs.writeFileSync("neural.wav", voice.speakWav("Hello from client-CPU neural TTS!"));
+fs.writeFileSync("laugh.wav", voice.soundWav("laugh", { intensity: 0.8 }));
+```
+
+### Setup in Native Rust & CLI
+
+```rust
+use tts::{TTS, VoiceConfig};
+
+let mut synth = TTS::new(VoiceConfig::female());
+synth.load_overlay(&std::fs::read("overlays/neural.ttsn")?)?;
+
+let speech = synth.speak("Hello from pure Rust neural TTS!");
+std::fs::write("out.wav", speech.to_wav())?;
+```
+
+```sh
+# Native CLI with the 13 MB neural voice + SFX overlay:
+cargo run --release --example say -- --voice female --overlay overlays/neural.ttsn "Hello from TTS!" neural.wav
+cargo run --release --example say -- --script --overlay overlays/neural.ttsn "[female] Guess what! [giggle] [male] [chuckle] Tell me." scene.wav
+
+# Or with the lightweight 185 KB Bark polish overlays:
+cargo run --release --example say -- --voice male --overlay overlays/male.ttso --overlay-strength 0.8 "Warm studio voice." bark.wav
+```
+
+### Optional 185 KB Bark Polish Overlay (`.ttso`)
+
+If you want to keep pure physical DSP speed (~300× RT) and tiny downloads, load the gender-specific `.ttso` files instead:
+
+```js
+const voice = new TTS("female");
+voice.loadOverlay(await fetch("./overlays/female.ttso").then(r => r.arrayBuffer()));
+voice.loadOverlay(await fetch("./overlays/male.ttso").then(r => r.arrayBuffer()));
+voice.setOverlayStrength(0.8); // optional 0..1 blend strength (null = model default)
+```
+
+### Self-Hosting `neural.ttsn`
+
+`neural.ttsn` is a plain static binary file — serve it from any CDN, S3 bucket, Cloudflare Pages, Netlify, Vercel, or Nginx/Apache server. Running `npm run build` automatically copies `overlays/*.ttsn` and `overlays/*.ttso` into `dist/overlays/` and configures `dist/_headers` with `Content-Type: application/octet-stream`, CORS (`Access-Control-Allow-Origin: *`), and caching headers. Enabling Brotli/gzip compression on your CDN shrinks the transfer to **~11.56 MB**.
 
 ---
 
@@ -380,7 +503,9 @@ const speaker = new TTS(slt);
 Because `tts.wasm` has **zero host imports**, any WebAssembly runtime (`wasmtime`, `wazero`, `wasmer`, Rust, Go, Python, C#) can call its linear-memory exports directly without JavaScript:
 
 - `tts_new(opts_ptr, opts_len) -> handle` (`(0, 0)` for default male, or UTF-8 preset/JSON)
-- `tts_alloc(len) -> ptr` (reusable UTF-8 input scratch buffer)
+- `tts_alloc(len) -> ptr` (reusable UTF-8 / binary input scratch buffer)
+- `tts_load_overlay(handle, ptr, len) -> 0|1|2` (`0` = male, `1` = female, `2` = any/neural `.ttsn`; `< 0` on error)
+- `tts_clear_overlay(handle) -> 0`, `tts_set_overlay_strength(handle, strength) -> 0` (`< 0` resets to default), `tts_has_overlay(handle) -> 0|1`
 - `tts_speak_wav(handle, ptr, len) -> 0` / `tts_speak_script_wav` / `tts_sing_wav` / `tts_sing_chorus_wav`
 - `tts_bytes_ptr() -> ptr`, `tts_bytes_len() -> len` (ready-to-play 16-bit 24 kHz RIFF `.wav`)
 - `tts_drop(handle)`
@@ -394,21 +519,26 @@ Because `tts.wasm` has **zero host imports**, any WebAssembly runtime (`wasmtime
 3. **Coarticulation & Intonation** (`src/frames.rs`, `src/sing.rs`): Class-specific formant transitions, diphthong trajectories, expressive statement/question/continuation F0 contours, plus singing portamento, bloom vibrato, and Sundberg high-pitch jaw/$F_1$ tracking.
 4. **Glottal Source & Vocal-Tract Cascade** (`src/render.rs`, `src/folds.rs`): Band-limited Liljencrants-Fant glottal pulses (with female posterior-chink spectral tilt and vowel-offset abduction) or physical 2-mass Ishizaka-Flanagan vocal folds driving a 5-formant cascade (its second and third resonances as sharp as a real voice's, not the textbook widths), nasal pole-zero branch, fricative/burst resonators, and studio room reflection.
 5. **Laughter & Vocal Sounds** (`src/vocal.rs`, `src/frames.rs`): Each sound is a short performance for the same renderer — poses for pitch, mouth, voice, breath and hiss — plus a whistled tone for the two sounds made by the air in the mouth rather than the folds. A duration is met by performing more or less of it. Laughing while speaking works on the frames of the speech itself: the pitch lifts, the formants move as the lips spread, and laugh calls are cut into the stressed vowels and added after the sentence.
+6. **Optional Client-CPU Neural Voice & SFX Overlay** (`src/neural.rs`, `src/polish.rs`): When `overlays/neural.ttsn` is loaded, the exact Rust `Plan` phoneme tokens drive a quantized `FastPitch-ConvNeXt` (`dim=256`, smooth intra-phone F0/energy glides, 4-layer PostNet) + `INT4_g32` QAT `Vocos-24kHz` + 1024-pt radix-2 iSTFT pipeline (plus 141 embedded voice-matched Mel SFX blueprints), executing 4-frame batched WASM `simd128` matrix multiplies directly on client CPU and emitting exact neural-duration lip-sync frames locked to `120` samples/frame.
 
 Measured on held-out sentences against real human recordings (`tools/eval.py` & `tools/closeness.py`):
 
-| Metric (male / female) | Original Port | TTS v1.0 | TTS v1.1 | TTS v1.2 | TTS v1.3 | Human Recordings |
+| Metric (male / female) | Original Port | TTS v1.0 | TTS v1.2 | TTS v1.3 (DSP) | **TTS v1.4 + `neural.ttsn`** | Human Recordings |
 |---|---|---|---|---|---|---|
-| Phoneme error rate — CMU Arctic | 38% / 44% | 9% / 8% | 8% / 8% | 7% / 7% | **8% / 7%** | 8–10% |
-| Phoneme error rate — blind unseen held-out | — | — | — | 7% / 7% | **5.4% / 6.2%** | 6–9% |
-| Predicted naturalness, UTMOS 1–5 — CMU Arctic | 2.69 / 2.38 | 3.55 / 3.59 | 3.61 / 3.63 | 3.78 / 3.78 | **3.91 / 3.97** | 4.3 |
-| Predicted naturalness, UTMOS 1–5 — blind unseen held-out | — | — | — | 3.77 / 3.86 | **4.05 / 4.06** | 4.3–4.4 |
+| Phoneme error rate — unseen DEV (`arctic/harvard/style`) | 38% / 44% | 9% / 8% | 7% / 7% | 8% / 7% | **5.3% / 5.0%** | 6–10% |
+| Phoneme error rate — blind unseen (`heldout/fresh30`) | — | — | 7% / 7% | 5.4% / 6.2% | **3.5% / 3.4%** | 6–9% |
+| Predicted naturalness, UTMOS 1–5 — unseen DEV | 2.69 / 2.38 | 3.55 / 3.59 | 3.78 / 3.78 | 3.91 / 3.97 | **4.29 / 4.35** | 4.3–4.4 |
+| Predicted naturalness, UTMOS 1–5 — blind unseen | — | — | 3.77 / 3.86 | 4.05 / 4.06 | **4.28 / 4.32** | 4.3–4.4 |
+| Signal quality, SQUIM — blind unseen | — | — | 3.79 / 4.15 | 4.21 / 4.78 | **4.53 / 4.21** | 4.5–4.9 |
+| Client-CPU WASM SIMD128 speed | — | ~400× RT | ~400× RT | ~450× RT | **12.8× RT** (15.4× SFX) | — |
 
 The step from v1.0 comes from how words are weighted (pronouns and auxiliaries no longer accented and dwelt on), a duration model refitted for it, compact /k g/ bursts and steadier loudness from word to word. Those held-out sentences were looked at while it was made; on 30 further sentences that no tuning has seen, the same step is +0.03 / +0.08 naturalness and 1.8 / 2.6 points fewer misheard sounds.
 
 The step from v1.1 to v1.2 comes from looking inside the sounds rather than at whole sentences (`tools/phones.py`): the level through every consonant, and the formants of every vowel and glide, in two readers and in the synthesizer on up to 300 of the same sentences. Where both readers differed from the synthesizer in the same way, the rule was changed and kept only if the two judges above agreed (several faithful changes were not kept: unreleased stops before consonants lost intelligibility, louder nasals lost naturalness). On 30 newly written sentences that none of it has seen, the step is +0.17 / +0.09 naturalness and 2.0 / 0.0 points fewer misheard sounds.
 
 The step from v1.2 to v1.3 separates the voiced tract path from lip/tooth turbulence so that per-gender 10-band tone curves and 4-section causal phase dispersion (~1 ms round-trip tract delay) warm and disperse the glottal harmonics without dulling bursts, turns on open-phase subglottal tracheal coupling and breath-group pitch declination, aligns the `F4/F5/F6` laryngeal speaker's formant cluster, and refines rhotic `[ɚ]` offglides, `/ɑr/` vs `/ɑ/`, coda `/l r/` coarticulation, and `/tr/`/`/spr/` stop clusters. On 20 blind unseen held-out sentences both voices cross 4.05 UTMOS (5.4% / 6.2% PER), and on 40 conversational sentences they reach 3.93 / 3.99 UTMOS, 4.21 / 4.78 SQUIM, and 7.7% / 9.4% zero-LM word error rate.
+
+The step from v1.3 to v1.4 keeps `tts.wasm` 100% pure vocal-tract synthesis by default (with faster blocked velvet-noise room rendering, branch-free mirrored 2-mass vocal-fold FIR, and long-clause syntactic phrasing splits) while adding an optional pure-Rust client-CPU neural voice + vocal SFX runtime (`overlays/neural.ttsn`, 13.07 MB raw / 11.56 MB gzipped, plus 185 KB `.ttso` Bark polish overlays). Trained on 2,448 clean studio utterances aligned to exact Rust `Plan` tokens with Speech+SFX teacher-distilled `INT4_g32` QAT `Vocos-24kHz`, `neural.ttsn` delivers **4.29 / 4.35** unseen DEV and **4.28 / 4.32** blind UTMOS, **4.53 / 4.21** blind SQUIM, **3.5% / 3.4%** blind PER, 141 ASR-gated voice-matched SFX blueprints, and ~18 ms word-locked lip-sync at **~12.8× real time** on client CPU in WASM SIMD128.
 
 ---
 
@@ -417,21 +547,25 @@ The step from v1.2 to v1.3 separates the voiced tract path from lip/tooth turbul
 Requires Rust (with `rustup target add wasm32-unknown-unknown`) and Node.js 18+:
 
 ```sh
-npm run build      # builds pkg/ AND an upload-ready static site in dist/
+npm run build      # builds pkg/ AND an upload-ready static site in dist/ (including overlays/)
 npm test           # runs Rust release unit tests + Node WASM smoke tests
 npm run demo       # starts local studio at http://localhost:8080/demo/
 python tools/sounds.py check   # what an AudioSet tagger hears in every laugh, sigh and cough
 python tools/phones.py levels  # each consonant's level through time, next to two real readers
 
-# Native CLI example:
+# Native CLI example (pure physical vocal tract):
 cargo run --release --example say -- --voice female "Hello from TTS!" hello.wav
 cargo run --release --example say -- --script "[female, excited] Hi! [deep] Hello." scene.wav
 cargo run --release --example say -- --script "[female] That is ridiculous! [giggle] [deep] [hmm] Quite. [sigh]" sounds.wav
 cargo run --release --example say -- --script "[female, laughing] You should have seen his face! [/laughing] [sigh=1.5s]" laughing.wav
 cargo run --release --example say -- --sing "[bpm=112] C4:1=Shine E4:1=on G4:2=bright" song.wav
+
+# Native CLI with optional 13 MB neural voice + SFX overlay:
+cargo run --release --example say -- --voice female --overlay overlays/neural.ttsn "Hello from neural TTS!" neural.wav
+cargo run --release --example say -- --script --overlay overlays/neural.ttsn "[female] Guess what! [giggle] [deep] [chuckle] Tell me." neural_scene.wav
 ```
 
-To deploy the demo to any static web host (Cloudflare Pages, Netlify, Vercel, S3, Apache/Nginx root, or a subfolder), upload the contents of **`dist/`** (`index.html`, `app.js`, `styles.css`, `tts.wasm`, `tts.js`, `tts.d.ts`, `_headers`, `profiles/`). Every asset path inside `dist/` is `./`-relative so it works at `/` or in any subdirectory with zero server configuration.
+To deploy the demo to any static web host (Cloudflare Pages, Netlify, Vercel, S3, Apache/Nginx root, or a subfolder), upload the contents of **`dist/`** (`index.html`, `app.js`, `styles.css`, `tts.wasm`, `tts.js`, `tts.d.ts`, `_headers`, `profiles/`, `overlays/`). Every asset path inside `dist/` is `./`-relative so it works at `/` or in any subdirectory with zero server configuration. Omit `dist/overlays/` if you only want the zero-model ~2 MB physical vocal-tract bundle.
 
 ---
 

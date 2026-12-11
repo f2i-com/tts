@@ -124,43 +124,67 @@ impl<'a> JsonParser<'a> {
         self.i += 1;
         let mut out = String::new();
         while self.i < self.s.len() {
+            let chunk_start = self.i;
+            while self.i < self.s.len() && !matches!(self.s[self.i], b'"' | b'\\') {
+                self.i += 1;
+            }
+            if self.i > chunk_start {
+                let s = std::str::from_utf8(&self.s[chunk_start..self.i])
+                    .map_err(|_| "invalid UTF-8")?;
+                out.push_str(s);
+            }
+            if self.i >= self.s.len() {
+                break;
+            }
             let b = self.s[self.i];
             self.i += 1;
             if b == b'"' {
                 return Ok(out);
             }
-            if b == b'\\' {
-                let esc = *self.s.get(self.i).ok_or("unterminated JSON escape")?;
-                self.i += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = std::str::from_utf8(
-                            self.s.get(self.i..self.i + 4).ok_or("short \\u escape")?,
-                        )
-                        .map_err(|_| "bad \\u escape")?;
-                        self.i += 4;
-                        let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad \\u hex")?;
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
+            // b == b'\\'
+            let esc = *self.s.get(self.i).ok_or("unterminated JSON escape")?;
+            self.i += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let hex = std::str::from_utf8(
+                        self.s.get(self.i..self.i + 4).ok_or("short \\u escape")?,
+                    )
+                    .map_err(|_| "bad \\u escape")?;
+                    self.i += 4;
+                    let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad \\u hex")?;
+                    if (0xD800..=0xDBFF).contains(&cp) {
+                        let mut paired = false;
+                        if self.s.get(self.i..self.i + 2) == Some(b"\\u") {
+                            let lo_hex = std::str::from_utf8(
+                                self.s.get(self.i + 2..self.i + 6).ok_or("short \\u escape")?,
+                            )
+                            .map_err(|_| "bad \\u escape")?;
+                            let lo = u32::from_str_radix(lo_hex, 16).map_err(|_| "bad \\u hex")?;
+                            if (0xDC00..=0xDFFF).contains(&lo) {
+                                self.i += 6;
+                                let combined = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                if let Some(ch) = char::from_u32(combined) {
+                                    out.push(ch);
+                                    paired = true;
+                                }
+                            }
                         }
+                        if !paired {
+                            out.push('\u{FFFD}');
+                        }
+                    } else {
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                     }
-                    _ => out.push(esc as char),
                 }
-            } else {
-                // Rewind 1 byte and decode full UTF-8 scalar
-                let start = self.i - 1;
-                let rest = std::str::from_utf8(&self.s[start..]).map_err(|_| "invalid UTF-8")?;
-                let ch = rest.chars().next().ok_or("empty UTF-8")?;
-                out.push(ch);
-                self.i = start + ch.len_utf8();
+                _ => out.push(esc as char),
             }
         }
         Err("unterminated JSON string".into())
@@ -1287,11 +1311,18 @@ mod ffi {
             -1
         }
 
-        fn read_str(&self, ptr: usize, len: usize) -> Result<String, String> {
+        fn read_bytes(&self, ptr: usize, len: usize) -> Result<&[u8], String> {
             if len == 0 {
+                return Ok(&[]);
+            }
+            Ok(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) })
+        }
+
+        fn read_str(&self, ptr: usize, len: usize) -> Result<String, String> {
+            let slice = self.read_bytes(ptr, len)?;
+            if slice.is_empty() {
                 return Ok(String::new());
             }
-            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
             std::str::from_utf8(slice)
                 .map(String::from)
                 .map_err(|_| "input is not valid UTF-8".to_string())
@@ -1924,10 +1955,15 @@ mod ffi {
     pub extern "C" fn tts_stream_read(stream_handle: i32, max_samples: usize) -> i32 {
         HOST.with(|h| {
             let mut h = h.borrow_mut();
+            if stream_handle <= 0 {
+                return h.set_err("SpeechStream has been freed");
+            }
             let cap = max_samples.min(1 << 22);
-            let mut buf = vec![0.0f32; cap];
+            let mut buf = std::mem::take(&mut h.out_samples);
+            buf.resize(cap, 0.0);
             let n = {
                 let Some(Some(stream)) = h.streams.get_mut((stream_handle - 1) as usize) else {
+                    h.out_samples = buf;
                     return h.set_err("SpeechStream has been freed");
                 };
                 stream.read(&mut buf)
@@ -2060,5 +2096,82 @@ mod ffi {
             };
             inst.lexicon.load_dictionary(&raw) as i32
         })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_load_overlay(handle: i32, ptr: usize, len: usize) -> i32 {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let bytes = match h.read_bytes(ptr, len) {
+                Ok(b) => b.to_vec(),
+                Err(e) => return h.set_err(e),
+            };
+            let inst = match h.get_inst_mut(handle) {
+                Ok(i) => i,
+                Err(e) => return h.set_err(e),
+            };
+            match inst.load_overlay(&bytes) {
+                Ok(crate::polish::OverlayGender::Male) => 0,
+                Ok(crate::polish::OverlayGender::Female) => 1,
+                Ok(crate::polish::OverlayGender::Any) => 2,
+                Err(e) => h.set_err(e),
+            }
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_clear_overlay(handle: i32) -> i32 {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let inst = match h.get_inst_mut(handle) {
+                Ok(i) => i,
+                Err(e) => return h.set_err(e),
+            };
+            inst.clear_overlay();
+            0
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_set_overlay_strength(handle: i32, strength: f32) -> i32 {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let inst = match h.get_inst_mut(handle) {
+                Ok(i) => i,
+                Err(e) => return h.set_err(e),
+            };
+            if strength < 0.0 {
+                inst.set_overlay_strength(None);
+            } else {
+                inst.set_overlay_strength(Some(strength));
+            }
+            0
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_has_overlay(handle: i32) -> i32 {
+        HOST.with(|h| {
+            let h = h.borrow();
+            match h.get_inst(handle) {
+                Ok(i) => i32::from(i.has_overlay()),
+                Err(_) => 0,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_parser_utf8_and_surrogates() {
+        let v = parse_json(r#"{"msg":"caf\u00e9 \uD83D\uDE00 — naïve","n":42}"#).unwrap();
+        assert_eq!(v.get("msg").and_then(JsonVal::as_str), Some("café 😀 — naïve"));
+        assert_eq!(v.get("n"), Some(&JsonVal::Num(42.0)));
+        // Unpaired surrogates degrade to U+FFFD instead of panicking or failing.
+        let lone = parse_json(r#""\uD83D solo""#).unwrap();
+        assert_eq!(lone.as_str(), Some("\u{FFFD} solo"));
     }
 }

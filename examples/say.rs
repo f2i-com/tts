@@ -42,7 +42,10 @@ fn main() {
     let mut sing_mode = false;
     let mut chorus_mode = false;
     let mut dict: Option<String> = None;
+    let mut overlay_paths: Vec<String> = Vec::new();
+    let mut overlay_strength: Option<f32> = None;
     let mut batch: Option<String> = None;
+    let mut plan_tokens_file: Option<String> = None;
     let mut levels = false;
     let mut timing = false;
     let mut dump_frames = false;
@@ -93,7 +96,17 @@ fn main() {
             // Use only the hand-tuned core lexicon + rules.
             "--core-lexicon" => core_only = true,
             "--dict" => dict = Some(args.next().expect("--dict <file>")),
+            "--overlay" => {
+                let p = args.next().expect("--overlay <path.ttsn|path.ttso>");
+                for item in p.split(',') {
+                    if !item.trim().is_empty() {
+                        overlay_paths.push(item.trim().to_string());
+                    }
+                }
+            }
+            "--overlay-strength" => overlay_strength = args.next().and_then(|v| v.parse().ok()),
             "--batch" => batch = Some(args.next().expect("--batch <file>")),
+            "--plan-tokens" => plan_tokens_file = Some(args.next().expect("--plan-tokens <file>")),
             _ => positional.push(arg),
         }
     }
@@ -164,6 +177,63 @@ fn main() {
         lexicon.load_dictionary(&text);
     }
     let mut synth = TTS::with_lexicon(cfg, lexicon);
+    for path in &overlay_paths {
+        let bytes = std::fs::read(path).expect("could not read overlay file");
+        synth.load_overlay(&bytes).expect("invalid overlay binary");
+    }
+    if let Some(s) = overlay_strength {
+        synth.set_overlay_strength(Some(s));
+    }
+
+    if let Some(path) = plan_tokens_file {
+        let jobs = std::fs::read_to_string(&path).expect("could not read plan-tokens file");
+        for line in jobs.lines() {
+            let mut parts = line.splitn(2, '\t');
+            let (Some(key), Some(text)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let plan = synth.plan(text);
+            let mut toks: Vec<String> = Vec::new();
+            toks.push("0,0,0,0,0".to_string()); // <BOS>
+            for clause in &plan.clauses {
+                let ctype: u8 = if clause.is_yes_no_question {
+                    3
+                } else if clause.is_question {
+                    2
+                } else if clause.is_exclaim {
+                    4
+                } else if matches!(clause.punc, ',' | ';' | ':') {
+                    1
+                } else {
+                    0
+                };
+                for w in &clause.words {
+                    let wt: u8 = match w.weight {
+                        tts::plan::Weight::Weak => 0,
+                        tts::plan::Weight::Light => 1,
+                        tts::plan::Weight::Content => 2,
+                    };
+                    for (pi, p) in w.phones.iter().enumerate() {
+                        let pid = p.ph as u8;
+                        if pid > 0 {
+                            let ws: u8 = if pi == 0 { 1 } else { 0 };
+                            toks.push(format!("{pid},{},{wt},{ctype},{ws}", p.stress.min(2)));
+                        }
+                    }
+                }
+                let punc_tok: u8 = match ctype {
+                    1 => 41, // comma/clause pause
+                    0 => 42, // period/statement
+                    2 => 43, // wh-question
+                    3 => 44, // yes/no question
+                    _ => 45, // exclamation
+                };
+                toks.push(format!("{punc_tok},0,0,{ctype},0"));
+            }
+            println!("{key}\t{}", toks.join(" "));
+        }
+        return;
+    }
 
     if let Some(path) = batch {
         let jobs = std::fs::read_to_string(&path).expect("could not read batch file");

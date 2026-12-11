@@ -12,10 +12,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkgDir = path.join(root, "pkg");
 fs.mkdirSync(pkgDir, { recursive: true });
 
-console.log("[tts] Compiling Rust -> wasm32-unknown-unknown (release)...");
+console.log("[tts] Compiling Rust -> wasm32-unknown-unknown (release + simd128)...");
+const rustFlags = [process.env.RUSTFLAGS || "", "-C target-feature=+simd128"].filter(Boolean).join(" ");
 execFileSync("cargo", ["build", "--target", "wasm32-unknown-unknown", "--release", "--lib"], {
   cwd: root,
   stdio: "inherit",
+  env: { ...process.env, RUSTFLAGS: rustFlags },
 });
 
 const rawWasmPath = path.join(root, "target", "wasm32-unknown-unknown", "release", "tts.wasm");
@@ -33,6 +35,7 @@ if (optProbe.status === 0) {
   console.log("[tts] Optimizing pkg/tts.wasm with wasm-opt -Oz...");
   const optRes = runWasmOpt([
     "-Oz",
+    "--enable-simd",
     "--enable-bulk-memory",
     "--enable-nontrapping-float-to-int",
     "--enable-sign-ext",
@@ -180,6 +183,10 @@ export class TTS {
   normalize(text) { return this.#inner.normalize(text); }
   addWord(word, phones) { return this.#inner.addWord(word, phones); }
   loadDictionary(text) { return this.#inner.loadDictionary(text); }
+  loadOverlay(bytes) { return this.#inner.loadOverlay(bytes); }
+  clearOverlay() { return this.#inner.clearOverlay(); }
+  setOverlayStrength(strength) { return this.#inner.setOverlayStrength(strength); }
+  hasOverlay() { return this.#inner.hasOverlay(); }
   free() { return this.#inner.free(); }
 }
 
@@ -412,6 +419,14 @@ export class TTS {
   normalize(text: string): string;
   addWord(word: string, phones: string): void;
   loadDictionary(text: string): number;
+  /** Loads an optional client-CPU overlay binary (\`.ttsn\` neural voice + SFX or \`.ttso\` Bark polish). */
+  loadOverlay(bytes: Uint8Array | ArrayBuffer): Gender | "any";
+  /** Unloads any loaded voice overlay, returning to pure physical vocal-tract synthesis. */
+  clearOverlay(): void;
+  /** Sets \`.ttso\` Bark polish blend strength (0..1), or null/undefined for the model default. */
+  setOverlayStrength(strength?: number | null): void;
+  /** Returns true when any \`.ttsn\` or \`.ttso\` overlay is currently loaded. */
+  hasOverlay(): boolean;
   free(): void;
 }
 

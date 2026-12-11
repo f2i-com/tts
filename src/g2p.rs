@@ -30,8 +30,8 @@ struct Tables {
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
     TABLES.get_or_init(|| {
-        let mut letters = HashMap::with_capacity(52_000);
-        let mut stress = HashMap::with_capacity(2_000);
+        let mut letters = HashMap::with_capacity(55_000);
+        let mut stress = HashMap::with_capacity(2_048);
         for line in RULES.lines() {
             // (a comment is "# ..."; a key that starts with "#" is a rule for the start of a
             // word - "#.h.i HH" - and there are thousands of them)

@@ -18,6 +18,7 @@ pound P AW1 N D
 pounds P AW1 N D Z
 euro Y UH1 R OW0
 euros Y UH1 R OW0 Z
+yen Y EH1 N
 twelfth T W EH1 L F TH
 eleventh IH0 L EH1 V AX N TH
 thirteenth TH ER1 T IY2 N TH
@@ -187,6 +188,12 @@ emails IY1 M EY2 L Z
 chatbot CH AE1 T B AA2 T
 chatbots CH AE1 T B AA2 T S
 typescript T AY1 P S K R IH2 P T
+postgres P OW1 S T G R EH2 S
+postgresql P OW1 S T G R EH2 S K Y UW2 EH1 L
+pytorch P AY1 T AO2 R CH
+kubernetes K UW2 B ER0 N EH1 T IY0 Z
+sqlite EH2 S K Y UW2 EH1 L AY2 T
+anthropic AE0 N TH R AA1 P IH0 K
 ubuntu UW B UH1 N T UW
 airbnb EH1 R B IY2 EH2 N B IY2
 bitcoin B IH1 T K OY2 N

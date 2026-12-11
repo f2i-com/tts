@@ -35,7 +35,7 @@ const UG_SIZE: usize = 4096;
 /// (see where the renderer applies them). Sung frames are made wider by the same factors, so
 /// that singing keeps the resonances it was tuned with.
 pub(crate) fn formant_sharpness(female: bool) -> (f64, f64) {
-    (crate::tune("bw2", if female { 0.82 } else { 0.7 }), crate::tune("bw3", if female { 0.6 } else { 0.55 }))
+    (crate::tune("bw2", if female { 0.82 } else { 0.64 }), crate::tune("bw3", if female { 0.6 } else { 0.5 }))
 }
 
 /// Level of the voice bar (voicing heard through a closed mouth), about 17 dB below vowels.
@@ -282,18 +282,27 @@ fn build_solved_lf_tables(deriv: &mut [f32], mut flow: Option<&mut [f32]>, tp: f
     }
 
     // Raised-cosine smoothing over ±16 table points (~0.4% of the period).
-    let k_rad: i32 = (crate::tune("k_rad", 16.0).round() as i32).clamp(2, 96);
+    let k_rad = (crate::tune("k_rad", 16.0).round() as usize).clamp(2, 96);
+    let mut weights = [0.0f64; 97];
+    let mut w_sum = 1.0f64;
+    weights[0] = 1.0;
+    let inv_kp1 = PI / (k_rad + 1) as f64;
+    for d in 1..=k_rad {
+        let w = 0.5 * (1.0 + (inv_kp1 * d as f64).cos());
+        weights[d] = w;
+        w_sum += 2.0 * w;
+    }
+    let inv_w_sum = 1.0 / w_sum;
     let mut smooth = vec![0.0f32; UG_SIZE];
     for (i, out) in smooth.iter_mut().enumerate() {
-        let mut acc = 0.0f64;
-        let mut w_sum = 0.0f64;
-        for d in -k_rad..=k_rad {
-            let w = 0.5 * (1.0 + ((PI * d as f64) / (k_rad + 1) as f64).cos());
-            let idx = ((i as i32 + d) & UG_MASK as i32) as usize;
-            acc += deriv[idx] as f64 * w;
-            w_sum += w;
+        let mut acc = deriv[i] as f64;
+        for d in 1..=k_rad {
+            let w = weights[d];
+            let a = deriv[(i + d) & UG_MASK] as f64;
+            let b = deriv[i.wrapping_sub(d) & UG_MASK] as f64;
+            acc += (a + b) * w;
         }
-        *out = (acc / w_sum) as f32;
+        *out = (acc * inv_w_sum) as f32;
     }
 
     let mut sq_sum = 0.0f64;
@@ -343,14 +352,14 @@ fn glottal_tables() -> &'static GlottalTables {
             Some(&mut warm_flow),
             if tp_r > 0.5 { (tp_r + 0.02).min(0.88) * warm_te } else { 0.46 },
             warm_te,
-            crate::tune("warm_return", 0.044),
+            crate::tune("warm_return", 0.032),
         );
         build_solved_lf_tables(
             &mut eg_lax,
             None,
             if tp_r > 0.5 { (tp_r + 0.03).min(0.89) * lax_te } else { 0.49 },
             lax_te,
-            crate::tune("lax_return", 0.075),
+            crate::tune("lax_return", 0.110),
         );
 
         // Demeaned, RMS-normalized flow pulse that drives the chest resonator.
@@ -377,6 +386,8 @@ fn glottal_tables() -> &'static GlottalTables {
 
 /// Length of the room's memory in half-rate samples (0.34 s at 12 kHz).
 const ROOM_LEN: usize = 4096;
+/// Number of half-rate samples processed per blocked room pass (divides `SAMPLES_PER_FRAME / 2 = 60`).
+const ROOM_BLOCK: usize = 6;
 
 /// The room's echo pattern: sparse, randomly signed reflections under an exponential decay
 /// ("velvet noise"), as (delay in half-rate samples, gain). The same for every voice.
@@ -416,14 +427,14 @@ fn room_taps() -> &'static [(u16, f32)] {
 /// to be as featureless as noise.) The tail is computed at half the sample rate - walls absorb
 /// the top end anyway - which keeps it cheap.
 struct Room {
-    buf: Box<[f32; ROOM_LEN]>,
+    /// Ring buffer plus `ROOM_BLOCK` guard slots mirroring `buf[0..ROOM_BLOCK]` so 4-sample
+    /// blocked reads never wrap mid-block while keeping the buffer in 16 KB (L1-resident).
+    buf: Box<[f32; ROOM_LEN + ROOM_BLOCK]>,
     taps: &'static [(u16, f32)],
     pos: usize,
     wet: f64,
     damp: f64,
     lp: f64,
-    first: f64,
-    second_half: bool,
     prev: f64,
     /// Running level of the tail (to know when it has died away).
     level: f64,
@@ -434,48 +445,82 @@ impl Room {
     /// below, 1 = 12 dB below.
     fn new(amount: f64) -> Room {
         Room {
-            buf: Box::new([0.0; ROOM_LEN]),
+            buf: Box::new([0.0; ROOM_LEN + ROOM_BLOCK]),
             taps: room_taps(),
             pos: 0,
             wet: amount * 2.0 * 10f64.powf(-18.0 / 20.0),
             damp: crate::tune("room_damp", 0.0),
             lp: 0.0,
-            first: 0.0,
-            second_half: false,
             prev: 0.0,
             level: 0.0,
         }
     }
 
-    /// One sample in, the room's tail out (the direct sound is not included).
-    #[inline]
-    fn process(&mut self, x: f64) -> f64 {
-        if !self.second_half {
-            self.first = x;
-            self.second_half = true;
-            return self.prev * self.wet;
+    /// Adds the room's tail onto one full 120-sample control frame in-place, processing 4
+    /// half-rate samples per tap pass (4x fewer tap reads and random lookups, bit-exact).
+    #[inline(never)]
+    fn add_frame(&mut self, frame: &mut [f64; SAMPLES_PER_FRAME]) {
+        const HALF_FRAME: usize = SAMPLES_PER_FRAME / 2; // 60 = 15 * ROOM_BLOCK
+        let buf = &mut *self.buf;
+        let taps = self.taps;
+        let wet = self.wet;
+        let damp = self.damp;
+        let mut lp = self.lp;
+        let mut prev = self.prev;
+        let mut level = self.level;
+        let mut pos = self.pos;
+
+        let mut h = 0usize;
+        while h < HALF_FRAME {
+            // Downsample 8 full-rate samples into 4 half-rate samples and write to ring.
+            let p0 = (pos + 1) & (ROOM_LEN - 1);
+            for j in 0..ROOM_BLOCK {
+                let s_idx = 2 * (h + j);
+                let x_half = (frame[s_idx] + frame[s_idx + 1]) * 0.5;
+                let x_in = if damp > 0.0 {
+                    lp += damp * (x_half - lp);
+                    lp
+                } else {
+                    x_half
+                };
+                let dst = (p0 + j) & (ROOM_LEN - 1);
+                let xf = x_in as f32;
+                buf[dst] = xf;
+                if dst < ROOM_BLOCK {
+                    buf[dst + ROOM_LEN] = xf;
+                }
+            }
+            pos = (pos + ROOM_BLOCK) & (ROOM_LEN - 1);
+
+            // Convolve 6 consecutive half-rate outputs per tap in explicit scalar locals (delay >= 48 > 6).
+            let (mut y0, mut y1, mut y2, mut y3, mut y4, mut y5) =
+                (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for &(delay, gain) in taps {
+                let base = (p0 + ROOM_LEN - delay as usize) & (ROOM_LEN - 1);
+                let s = &buf[base..base + ROOM_BLOCK];
+                y0 += s[0] * gain;
+                y1 += s[1] * gain;
+                y2 += s[2] * gain;
+                y3 += s[3] * gain;
+                y4 += s[4] * gain;
+                y5 += s[5] * gain;
+            }
+
+            let tails = [y0 as f64, y1 as f64, y2 as f64, y3 as f64, y4 as f64, y5 as f64];
+            for (j, &tail) in tails.iter().enumerate() {
+                let s_idx = 2 * (h + j);
+                frame[s_idx] += prev * wet;
+                frame[s_idx + 1] += (prev + tail) * 0.5 * wet;
+                prev = tail;
+                level = level * 0.998 + tail.abs() * 0.002;
+            }
+            h += ROOM_BLOCK;
         }
-        self.second_half = false;
-        self.pos = (self.pos + 1) & (ROOM_LEN - 1);
-        let x_half = (self.first + x) * 0.5;
-        let x_in = if self.damp > 0.0 {
-            self.lp += self.damp * (x_half - self.lp);
-            self.lp
-        } else {
-            x_half
-        };
-        self.buf[self.pos] = x_in as f32;
-        let mut tail = 0.0f32;
-        // (the masked index of a fixed-size buffer needs no bounds check: this loop is half
-        // of the renderer's time)
-        for &(delay, gain) in self.taps {
-            tail += self.buf[(self.pos + ROOM_LEN - delay as usize) & (ROOM_LEN - 1)] * gain;
-        }
-        let tail = tail as f64;
-        let out = (self.prev + tail) * 0.5 * self.wet;
-        self.prev = tail;
-        self.level = self.level * 0.998 + tail.abs() * 0.002;
-        out
+
+        self.pos = pos;
+        self.lp = lp;
+        self.prev = prev;
+        self.level = level;
     }
 }
 
@@ -522,8 +567,8 @@ struct State {
     /// The resonators above the articulated formants.
     up_y1: [f64; UPPER_MAX],
     up_y2: [f64; UPPER_MAX],
-    /// High-pass (four biquads) that keeps only the top of what the upper resonators add.
-    up_hp: [f64; 16],
+    /// High-pass (four transposed direct-form-II biquads) keeping only the top of upper resonators.
+    up_hp: [[f64; 2]; 4],
     /// High-pass state of the breath noise in the top octave.
     top_x1: f64,
     top_x2: f64,
@@ -554,10 +599,10 @@ struct State {
     fr2_y2: f64,
     asp_lp: f64,
     asp_lp2: f64,
-    hp_x: [f64; 4],
-    hp_y: [f64; 4],
-    /// Memory of the ceiling on the frication noise (two sections).
-    flp: [f64; 4],
+    /// Two-section frication high-pass state: [x1, x2, y1, y2] per section.
+    hp: [[f64; 4]; 2],
+    /// Memory of the ceiling on the frication noise (two transposed direct-form-II sections).
+    flp: [[f64; 2]; 2],
     /// Phase of the whistled tone, and the slow wander of its level.
     tone_phase: f64,
     tone_drift: f64,
@@ -565,11 +610,12 @@ struct State {
     hnm_lp: f64,
     prev_par_in: f64,
     prev_oral: f64,
-    eq_z1: [f64; TONE_BANDS],
-    eq_z2: [f64; TONE_BANDS],
-    ap_z: [f64; 8],
+    eq_z: [[f64; 2]; TONE_BANDS],
+    ap_z: [[f64; 2]; 4],
     /// Whether the previous frame was a stop burst (to find the instant of release).
     prev_burst: bool,
+    /// True once the entire voiced-tract filter chain has decayed to zero with no voiced drive.
+    voiced_quiet: bool,
     /// Which pulse of the open-quotient bank the current glottal cycle uses.
     oq_idx: usize,
     /// Subglottal (windpipe) pole-zero pair.
@@ -619,7 +665,7 @@ impl State {
             y6_1: 0.0,
             up_y1: [0.0; UPPER_MAX],
             up_y2: [0.0; UPPER_MAX],
-            up_hp: [0.0; 16],
+            up_hp: [[0.0; 2]; 4],
             top_x1: 0.0,
             top_x2: 0.0,
             top_y1: 0.0,
@@ -649,19 +695,18 @@ impl State {
             fr2_y2: 0.0,
             asp_lp: 0.0,
             asp_lp2: 0.0,
-            hp_x: [0.0; 4],
-            hp_y: [0.0; 4],
-            flp: [0.0; 4],
+            hp: [[0.0; 4]; 2],
+            flp: [[0.0; 2]; 2],
             tone_phase: 0.0,
             tone_drift: 0.0,
             hnm_prev: 0.0,
             hnm_lp: 0.0,
             prev_par_in: 0.0,
             prev_oral: 0.0,
-            eq_z1: [0.0; TONE_BANDS],
-            eq_z2: [0.0; TONE_BANDS],
-            ap_z: [0.0; 8],
+            eq_z: [[0.0; 2]; TONE_BANDS],
+            ap_z: [[0.0; 2]; 4],
             prev_burst: false,
+            voiced_quiet: true,
             oq_idx: 16,
             tr_x1: 0.0,
             tr_x2: 0.0,
@@ -670,6 +715,115 @@ impl State {
             dc_x1: 0.0,
             dc_y1: 0.0,
         }
+    }
+
+    #[inline]
+    fn voiced_is_silent(&self, tone_eq_n: usize) -> bool {
+        let e = self.tilt_y.abs()
+            + self.edge[2].abs()
+            + self.edge[3].abs()
+            + self.nm1_1.abs()
+            + self.nm1_2.abs()
+            + self.tr_y1.abs()
+            + self.tr_y2.abs()
+            + self.y1_1.abs()
+            + self.y1_2.abs()
+            + self.y2_1.abs()
+            + self.y2_2.abs()
+            + self.y3_1.abs()
+            + self.y3_2.abs()
+            + self.y4_1.abs()
+            + self.y4_2.abs()
+            + self.y5_1.abs()
+            + self.y5_2.abs()
+            + self.y6_1.abs()
+            + self.y6_2.abs()
+            + self.pir_y1.abs()
+            + self.pir_y2.abs()
+            + self.p2_1.abs()
+            + self.p2_2.abs()
+            + self.p3_1.abs()
+            + self.p3_2.abs()
+            + self.muc1.abs()
+            + self.muc2.abs()
+            + self.ch1.abs()
+            + self.ch2.abs()
+            + self.vb1.abs()
+            + self.vb2.abs()
+            + self.top_y1.abs()
+            + self.top_y2.abs();
+        if e >= 1e-12 {
+            return false;
+        }
+        for h in &self.up_hp {
+            if h[0].abs() + h[1].abs() >= 1e-12 {
+                return false;
+            }
+        }
+        for z in &self.eq_z[..tone_eq_n] {
+            if z[0].abs() + z[1].abs() >= 1e-12 {
+                return false;
+            }
+        }
+        for z in &self.ap_z {
+            if z[0].abs() + z[1].abs() >= 1e-12 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn clear_voiced(&mut self) {
+        self.tilt_x = 0.0;
+        self.tilt_y = 0.0;
+        self.edge = [0.0; 4];
+        self.nm1_1 = 0.0;
+        self.nm1_2 = 0.0;
+        self.nz_x1 = 0.0;
+        self.nz_x2 = 0.0;
+        self.tr_x1 = 0.0;
+        self.tr_x2 = 0.0;
+        self.tr_y1 = 0.0;
+        self.tr_y2 = 0.0;
+        self.y1_1 = 0.0;
+        self.y1_2 = 0.0;
+        self.y2_1 = 0.0;
+        self.y2_2 = 0.0;
+        self.y3_1 = 0.0;
+        self.y3_2 = 0.0;
+        self.y4_1 = 0.0;
+        self.y4_2 = 0.0;
+        self.y5_1 = 0.0;
+        self.y5_2 = 0.0;
+        self.y6_1 = 0.0;
+        self.y6_2 = 0.0;
+        self.up_y1 = [0.0; UPPER_MAX];
+        self.up_y2 = [0.0; UPPER_MAX];
+        self.up_hp = [[0.0; 2]; 4];
+        self.top_x1 = 0.0;
+        self.top_x2 = 0.0;
+        self.top_y1 = 0.0;
+        self.top_y2 = 0.0;
+        self.pir_x1 = 0.0;
+        self.pir_x2 = 0.0;
+        self.pir_y1 = 0.0;
+        self.pir_y2 = 0.0;
+        self.prev_oral = 0.0;
+        self.prev_par_in = 0.0;
+        self.p2_1 = 0.0;
+        self.p2_2 = 0.0;
+        self.p3_1 = 0.0;
+        self.p3_2 = 0.0;
+        self.muc1 = 0.0;
+        self.muc2 = 0.0;
+        self.ch1 = 0.0;
+        self.ch2 = 0.0;
+        self.vb1 = 0.0;
+        self.vb2 = 0.0;
+        self.eq_z = [[0.0; 2]; TONE_BANDS];
+        self.ap_z = [[0.0; 2]; 4];
+        self.voiced_quiet = true;
     }
 }
 
@@ -733,7 +887,7 @@ fn larynx_for(cfg: &VoiceConfig) -> Arc<Larynx> {
     let (pressure, gap, zip, softer, peel, closure, warmth) = if female {
         (800.0, 0.118e-3, 0.0, 0.04e-3, 0.40e-3, crate::config::FEMALE_CLOSURE, 0.62)
     } else {
-        (510.0, 0.099e-3, 0.065e-3, 0.12e-3, 0.54e-3, crate::config::MALE_CLOSURE, 0.56)
+        (750.0, 0.099e-3, 0.065e-3, 0.12e-3, 0.54e-3, crate::config::MALE_CLOSURE, 0.56)
     };
     let usual = Drive {
         tension: 1.0,
@@ -877,8 +1031,9 @@ pub struct Renderer {
     energy_scale: f64,
     /// Whether the man's voice gets the speech source tilt (off for vocal sounds).
     speech_tilt: bool,
-    /// Tone equalizer for the voiced sound; `None` when the curve is flat.
-    tone_eq: Option<[[f64; 5]; TONE_BANDS]>,
+    /// Compacted active bands of the tone equalizer for the voiced sound, and how many are active.
+    tone_eq: [[f64; 5]; TONE_BANDS],
+    tone_eq_n: usize,
     st: State,
     room: Room,
     room_on: bool,
@@ -981,20 +1136,21 @@ impl Renderer {
         // everything else is balanced against, stays as it is. Because the branch hangs off
         // the tract, the top band moves with the articulation as a real voice's does.
         let air = clamp(cfg.air, 0.0, 1.0);
-        let upper_n = if air > 0.0 { UPPER_MAX } else { 0 };
         let mut upper = [(1.0, 0.0, 0.0); UPPER_MAX];
-        {
+        let mut upper_n = 0usize;
+        if air > 0.0 {
             let spacing = 1000.0 * (1.0 + (formant_scale - 1.0) * 0.72);
             let first = if has_f6 { f6_hz } else { f5_hz } + spacing;
-            for (k, u) in upper.iter_mut().enumerate() {
+            for k in 0..UPPER_MAX {
                 let f = first + spacing * k as f64;
                 if f > 0.47 * fs {
-                    continue; // past the top of the band: leave it out
+                    break; // past the top of the band: leave it out
                 }
                 let r = (-PI * (700.0 + 0.08 * (f - 5000.0).max(0.0)) * inv_fs).exp();
                 let b = 2.0 * r * (TAU * f * inv_fs).cos();
                 let c = -r * r;
-                *u = (1.0 - b - c, b, c);
+                upper[upper_n] = (1.0 - b - c, b, c);
+                upper_n += 1;
             }
         }
         // 1 = the level measured in real speakers; the scale is squared so that the lower
@@ -1023,7 +1179,7 @@ impl Renderer {
             5600.0,
         );
         let cos_pir = (TAU * f_pir_hz * inv_fs).cos();
-        let r_pir_z = crate::tune("pir_z", 0.86);
+        let r_pir_z = crate::tune("pir_z", if female { 0.82 } else { 0.86 });
         let r_pir_p = 0.79;
         let pir_b1 = -2.0 * r_pir_z * cos_pir;
         let pir_b2 = r_pir_z * r_pir_z;
@@ -1035,7 +1191,7 @@ impl Renderer {
         // (This and the notch above leave the vowels 6-20 dB short of two 24 kHz reference
         // voices between 3.3 and 6 kHz. Opening them up matched the references and scored
         // lower: the synthesizer's own top end is noise where a voice has harmonics.)
-        let muc_cut_hz = crate::tune("muc_cut", if female { 5750.0 } else { 5650.0 });
+        let muc_cut_hz = crate::tune("muc_cut", if female { 5750.0 } else { 5150.0 });
         let muc_pole = (-TAU * muc_cut_hz * inv_fs).exp();
         let muc_gain = 1.0 - muc_pole;
 
@@ -1061,6 +1217,42 @@ impl Renderer {
         let a_ch = 1.0 - b_ch - c_ch;
 
         let done = frames.is_empty();
+        // (a breathy man's voice holds the glottis open for longer; in a woman's that
+        // only cost naturalness, on top of what her higher open quotient already gives;
+        // the male LF table also closes slightly crisper than the nominal setting)
+        let oq_base = clamp(
+            cfg.open_quotient
+                + if female { 0.0 } else { -0.03 }
+                + crate::tune("breathy_oq", if female { 0.0 } else { 0.05 }) * crate::config::breathy_excess(breathiness),
+            0.5,
+            0.8,
+        );
+        let (tone_eq, tone_eq_n) = {
+            let mut tone = cfg.effective_tone();
+            let nat_eq = crate::tune("nat_eq", 1.0);
+            if nat_eq != 0.0 {
+                // Per-gender voiced-path spectral calibration compensating cascade F1-skirt
+                // excess (1-2.2 kHz) and matching natural chest warmth and upper presence.
+                const MALE_BASE_EQ: [f64; TONE_BANDS] =
+                    [4.02, 2.27, 0.28, -1.79, -2.35, -1.32, -0.27, -0.19, -0.59, -1.08];
+                const FEMALE_BASE_EQ: [f64; TONE_BANDS] =
+                    [0.15, 1.80, 1.14, -1.31, -2.04, -0.60, 1.48, 1.86, 2.38, 3.17];
+                let base = if female { &FEMALE_BASE_EQ } else { &MALE_BASE_EQ };
+                for (t, &b) in tone.iter_mut().zip(base.iter()) {
+                    *t += b * nat_eq;
+                }
+            }
+            let mut bands = [[1.0, 0.0, 0.0, 0.0, 0.0]; TONE_BANDS];
+            let mut count = 0usize;
+            for (i, &g) in tone.iter().enumerate() {
+                if g.abs() > 0.05 {
+                    bands[count] = tone_band(i, g);
+                    count += 1;
+                }
+            }
+            (bands, count)
+        };
+
         Renderer {
             frames,
             frame_idx: 0,
@@ -1138,20 +1330,14 @@ impl Renderer {
             hnm_air_gain: if female { 0.11 } else { 0.15 }
                 + breathiness * 0.22
                 + crate::tune("breathy_hnm", 0.75) * crate::config::breathy_excess(breathiness),
-            // (a breathy man's voice holds the glottis open for longer; in a woman's that
-            // only cost naturalness, on top of what her higher open quotient already gives)
-            oq_base: clamp(
-                cfg.open_quotient + crate::tune("breathy_oq", if female { 0.0 } else { 0.05 }) * crate::config::breathy_excess(breathiness),
-                0.5,
-                0.8,
-            ),
+            oq_base,
             pitch_oq: 0.015 * clamp(cfg.pitch_coupling, 0.0, 1.0),
             subglottal: clamp(cfg.subglottal, 0.0, 1.0),
             // (the male factor was 0.22: that put the fundamental 6 dB above the second
             // harmonic, where two real male speakers have it 2-3 dB below; tools/model_gaps.py)
             // ... and the female one 0.52: 9 dB between the first two harmonics where the
             // reference voice has 4)
-            chest_mix: chest_resonance * if female { crate::tune("chest_f", 0.38) } else { crate::tune("chest_m", 0.064) },
+            chest_mix: chest_resonance * if female { crate::tune("chest_f", 0.38) } else { crate::tune("chest_m", 0.035) },
             roughness,
             vibrato_depth: vibrato * 0.014,
             // Calibrated so conversational speech peaks around 0.55 without clipping.
@@ -1160,34 +1346,11 @@ impl Renderer {
             out_gain: if female { 0.20 } else { 0.19 } * if cfg.folds { crate::tune("fold_level", 1.2) } else { 1.0 },
             energy_scale: 1.0,
             speech_tilt: true,
-            tone_eq: {
-                let mut tone = cfg.effective_tone();
-                let nat_eq = crate::tune("nat_eq", 1.0);
-                if nat_eq != 0.0 {
-                    // Per-gender voiced-path spectral calibration compensating cascade F1-skirt
-                    // excess (1-2.2 kHz) and matching natural chest warmth and upper presence.
-                    const MALE_BASE_EQ: [f64; TONE_BANDS] =
-                        [4.02, 2.27, 0.28, -1.79, -2.35, -1.32, -0.27, -0.19, -0.59, -1.08];
-                    const FEMALE_BASE_EQ: [f64; TONE_BANDS] =
-                        [0.15, 1.80, 1.14, -1.31, -2.04, -0.60, 1.48, 1.86, 2.38, 3.17];
-                    let base = if female { &FEMALE_BASE_EQ } else { &MALE_BASE_EQ };
-                    for (t, &b) in tone.iter_mut().zip(base.iter()) {
-                        *t += b * nat_eq;
-                    }
-                }
-                if tone.iter().any(|g| g.abs() > 0.05) {
-                    let mut bands = [[1.0, 0.0, 0.0, 0.0, 0.0]; TONE_BANDS];
-                    for (i, band) in bands.iter_mut().enumerate() {
-                        *band = tone_band(i, tone[i]);
-                    }
-                    Some(bands)
-                } else {
-                    None
-                }
-            },
+            tone_eq,
+            tone_eq_n,
             st: {
                 let mut st = State::new();
-                st.oq_idx = oq_index(clamp(cfg.open_quotient, 0.5, 0.74));
+                st.oq_idx = oq_index(oq_base.min(0.74));
                 st
             },
             room: Room::new(clamp(cfg.room, 0.0, 1.0)),
@@ -1198,6 +1361,10 @@ impl Renderer {
 
     pub fn frames(&self) -> &[Frame] {
         &self.frames
+    }
+
+    pub(crate) fn frames_mut(&mut self) -> &mut [Frame] {
+        &mut self.frames
     }
 
     pub fn into_frames(self) -> Vec<Frame> {
@@ -1236,10 +1403,11 @@ impl Renderer {
         // pressure pulse.
         // Breath noise at the glottis (/h/, aspiration): how dull it is, how loud, and how
         // much of its top end reaches the lips past the tract's own roll-off.
-        let pitch_lax = crate::tune("pitch_lax", 0.0);
-        // (negative: the folds close harder on a lifted syllable, so the voice brightens as
-        // it rises - the upper bands of a real voice gain 1.2-1.4 dB per dB of level)
-        let pitch_warm = crate::tune("pitch_warm", -0.03);
+        // Stretched higher-pitch vocal folds close more gently (warmer return phase, slightly
+        // softer/more open closure), also compensating the LF wavetable's constant-fraction
+        // return phase whose cutoff otherwise rises with F0.
+        let pitch_lax = crate::tune("pitch_lax", if self.is_female { 0.025 } else { 0.015 });
+        let pitch_warm = crate::tune("pitch_warm", 0.025);
         let stress_warm = crate::tune("stress_warm", 1.0);
         // How sharply the tract rings: the widths of the first three resonances, as multiples
         // of what the phone tables give. The second and third are narrower than the tables'
@@ -1249,7 +1417,10 @@ impl Renderer {
         let (bw2, bw3) = formant_sharpness(self.is_female);
         let asp_a1 = crate::tune("asp_a1", 0.62);
         let asp_a2 = crate::tune("asp_a2", 0.52);
-        let asp_gain = crate::tune("asp_gain", 1.85);
+        let asp_gain = crate::tune(
+            "asp_gain",
+            if self.is_female { 1.85 } else if self.speech_tilt { 1.30 } else { 1.55 },
+        );
         let asp_hf = crate::tune("asp_hf", 0.0);
         let par_tap = self.presence_tap;
         let pulses = self.pulses.clone();
@@ -1261,16 +1432,19 @@ impl Renderer {
         // that hiss and bursts stand against the voice as they do in recordings of people:
         // tools/eval.py levels), how long the folds run before the voice is heard (s), and
         // their share in the chest sound.
-        let fold_effort = crate::tune("fold_effort", if self.is_female { 0.4 } else { 0.18 });
-        let fold_lax_gap = crate::tune("fold_lax_gap", if self.is_female { 0.15e-3 } else { 0.2e-3 });
-        let fold_gain = crate::tune("fold_gain", if self.is_female { 0.55 } else { 0.72 });
+        let fold_effort = crate::tune("fold_effort", if self.is_female { 0.12 } else { 0.10 });
+        let fold_lax_gap = crate::tune("fold_lax_gap", if self.is_female { 0.12e-3 } else { 0.14e-3 });
+        let fold_gain = crate::tune("fold_gain", if self.is_female { 0.68 } else { 0.77 });
         let fold_preroll = crate::tune("fold_preroll", 0.02);
-        let fold_chest = crate::tune("fold_chest", if self.is_female { 4.4 } else { 6.9 });
+        let fold_chest = crate::tune("fold_chest", if self.is_female { 2.6 } else { 3.4 });
         let fold_lax_quiet = crate::tune("fold_lax_quiet", 0.1);
         let creak_am = crate::tune("creak_am", 0.44);
         let creak_fm = crate::tune("creak_fm", 0.14);
         let burst_sharp = crate::tune("burst_sharp", 6.0);
-        let transient = crate::tune("transient", 4.0);
+        let transient = crate::tune(
+            "transient",
+            if !self.is_female && self.speech_tilt { 1.6 } else { 4.0 },
+        );
         let m_fric_nsib = crate::tune("m_fric_nsib", 1.0);
         let m_fric_sib = crate::tune("m_fric_sib", 1.0);
         let air_after_muc = crate::tune("air_after_muc", 0.35);
@@ -1282,7 +1456,7 @@ impl Renderer {
         // move toward the reader's balance, and both judges agree on nine sets of sentences.
         // (The woman's voice is marked down by the predictor with any such tilt.)
         let glot_tilt = if self.is_female {
-            crate::tune("glot_tilt", 0.22)
+            if self.speech_tilt { crate::tune("glot_tilt", 0.34) } else { 0.22 }
         } else if self.speech_tilt {
             crate::tune("glot_tilt_m", 0.77)
         } else {
@@ -1295,11 +1469,11 @@ impl Renderer {
         } else {
             0.0
         };
-        let hnm_scale = crate::tune(if self.is_female { "hnm_f" } else { "hnm_m" }, if self.is_female { 1.0 } else { 0.82 });
+        let hnm_scale = crate::tune(if self.is_female { "hnm_f" } else { "hnm_m" }, if self.is_female { 1.0 } else { 0.76 });
         let hnm_lp_a = crate::tune("hnm_lp_a", 0.44);
         let flutter_scale = crate::tune("flutter", 0.28);
         let oq_mod_scale = crate::tune("oq_mod", 1.0);
-        let effort_tilt = crate::tune("effort_tilt", if self.is_female { 0.015 } else { 0.0 });
+        let effort_tilt = crate::tune("effort_tilt", -0.010);
         let cyc_shape_sd = crate::tune("cyc_shape", 0.02);
         let seal_lp = crate::tune("seal_lp", 1.0);
         let fric_mix = crate::tune(
@@ -1363,12 +1537,16 @@ impl Renderer {
         let roughness = self.roughness;
         let vibrato_depth = self.vibrato_depth;
         let out_gain = self.out_gain;
-        let tone_eq = self.tone_eq;
+        let tone_eq = &self.tone_eq[..self.tone_eq_n];
+        let tone_eq_n = self.tone_eq_n;
+        let ug_body: &[f32; UG_SIZE] = ug_body.try_into().unwrap();
         let f4_base = self.f4_base;
         let r4 = (-PI * self.b4_hz * inv_fs).exp();
         let c4c = -r4 * r4;
         let base_ref_f0 = self.base_ref_f0;
+        let inv_base_ref_f0 = 1.0 / base_ref_f0;
         let is_female = self.is_female;
+        let has_larynx = larynx.is_some();
 
         let max_frames = frame_count.min(out.len() / SAMPLES_PER_FRAME);
         let mut write_idx = 0usize;
@@ -1397,7 +1575,7 @@ impl Renderer {
             let burst_onset = f_cur.is_burst && !s.prev_burst;
             s.prev_burst = f_cur.is_burst;
             let is_sib = matches!(f_cur.phone, Ph::S | Ph::Z | Ph::SH | Ph::ZH | Ph::CH | Ph::JH);
-            let fric_voice_scale = if self.speech_tilt && larynx.is_none() && !is_female {
+            let fric_voice_scale = if self.speech_tilt && !has_larynx && !is_female {
                 if is_sib { m_fric_sib } else { m_fric_nsib }
             } else {
                 1.0
@@ -1438,103 +1616,76 @@ impl Renderer {
 
             let cur_stress = f_cur.stress;
             let (cur_fric_g1, cur_fric_g2) = (f_cur.fric_g1, f_cur.fric_g2);
-            let mut frame_sq_sum = 0.0f64;
+
+            // Track whether formant/frication parameters vary across substeps of this frame
+            // so steady plateaus reuse exp()/cos() coefficients across substeps 1..n_substeps.
+            let same_f1 = f_cur.f1 == f_next.f1 && f_cur.b1 == f_next.b1;
+            let same_f2 = same_f1 && f_cur.f2 == f_next.f2 && f_cur.b2 == f_next.b2;
+            let same_f3 = same_f2 && f_cur.f3 == f_next.f3 && f_cur.b3 == f_next.b3;
+            let same_f4 = same_f2 && f_cur.f0 == f_next.f0;
+            let same_nas = f_cur.nasal == f_next.nasal && f_cur.fnz == f_next.fnz;
+            let same_fric_f = f_cur.fric_f1 == f_next.fric_f1
+                && f_cur.fric_b1 == f_next.fric_b1
+                && f_cur.fric_f2 == f_next.fric_f2
+                && f_cur.fric_b2 == f_next.fric_b2
+                && f_cur.fric_hp == f_next.fric_hp
+                && f_cur.fric_lp == f_next.fric_lp;
+
+            let mut voiced_coeff_valid = false;
+            let (mut a1c, mut b1c, mut c1c) = (0.0, 0.0, 0.0);
+            let (mut b1o, mut c1o) = (0.0, 0.0);
+            let mut b1o_valid = false;
+            let (mut a2c, mut b2c, mut c2c) = (0.0, 0.0, 0.0);
+            let (mut a3c, mut b3c, mut c3c) = (0.0, 0.0, 0.0);
+            let (mut a4c, mut b4c) = (0.0, 0.0);
+            let (mut nz_b1, mut nz_b2, mut nz_norm) = (0.0, 0.0, 0.0);
+
+            let mut fric_coeff_valid = false;
+            let (mut rf1, mut bf1, mut cf1, mut gf1) = (0.0, 0.0, 0.0, 0.0);
+            let (mut rf2, mut bf2, mut cf2, mut gf2) = (0.0, 0.0, 0.0, 0.0);
+            let (mut hp_on, mut hp_b0, mut hp_a1, mut hp_a2) = (false, 0.0, 0.0, 0.0);
+            let mut lp: Option<[(f64, f64, f64); 2]> = None;
+
+            // Per-frame L1-resident scratch buffers for 3-pass block rendering:
+            // Pass 1 computes time-varying source + F1..F4 + parallel tap + frication.
+            // Pass 2 runs each static vocal-tract filter (F5, F6, upper, upper_hp, piriform,
+            //   mucosa, tone_eq, ap_voiced) one biquad at a time across the frame so every
+            //   stage stays register-resident with zero stack spills.
+            // Pass 3 applies 4-sample blocked Room, DC blocker, and soft limiter.
+            let mut y_buf = [0.0f64; SAMPLES_PER_FRAME];
+            let mut par_buf = [0.0f64; SAMPLES_PER_FRAME];
+            let mut aux_buf = [0.0f64; SAMPLES_PER_FRAME];
+            let mut dry_buf = [0.0f64; SAMPLES_PER_FRAME];
+            let mut oral_open_sub = [1.0f64; 8];
+            let mut air_open_sub = [1.0f64; 8];
+            let mut muc_sub = [(muc_pole, muc_gain); 8];
+            let mut first_voiced_sub = n_substeps;
+            let mut frame_had_voiced_drive = false;
 
             for sub in 0..n_substeps {
+                let s_base = sub * SUBSTEP_SAMPLES;
                 let alpha = sub as f64 * inv_substeps;
                 let lerp = |a: f64, b: f64| a + (b - a) * alpha;
-                let f0 = lerp(f_cur.f0, f_next.f0);
-                let f1 = lerp(f_cur.f1, f_next.f1);
-                let mut f2 = lerp(f_cur.f2, f_next.f2);
-                let mut f3 = lerp(f_cur.f3, f_next.f3);
-                // F4 follows tongue frontness and pitch smoothly at substep rate.
-                let f4_dyn = clamp(
-                    f4_base
-                        * (1.0
-                            + 0.035 * ((f2 - 1450.0) * 0.001)
-                            + 0.020 * ((f0 - base_ref_f0) / base_ref_f0)),
-                    2550.0,
-                    5050.0,
-                );
-                let b4c = 2.0 * r4 * (TAU * f4_dyn * inv_fs).cos();
-                let a4c = 1.0 - b4c - c4c;
-                let mut b1 = lerp(f_cur.b1, f_next.b1);
-                let b2 = lerp(f_cur.b2, f_next.b2) * bw2;
-                let b3 = lerp(f_cur.b3, f_next.b3) * bw3;
-                let fnz = lerp(f_cur.fnz, f_next.fnz);
                 let av = lerp(f_cur.av, f_next.av);
                 let ah = lerp(f_cur.ah, f_next.ah);
+                let avb = lerp(f_cur.avb, f_next.avb);
                 // A stop release is an explosion: its noise starts at once, not as a ramp.
                 let af = if into_burst {
                     f_cur.af + (f_next.af - f_cur.af) * alpha.powf(burst_sharp)
                 } else {
                     lerp(f_cur.af, f_next.af)
                 };
-                let avb = lerp(f_cur.avb, f_next.avb);
-                let nasal = lerp(f_cur.nasal, f_next.nasal);
-                let oral_seal = lerp(f_cur.oral_seal, f_next.oral_seal);
-                let lax = lerp(f_cur.lax, f_next.lax);
-                let creak = lerp(f_cur.creak, f_next.creak);
                 // A whistle is not made by the folds or by turbulence but by the air in the
                 // mouth ringing behind the lips: a nearly pure tone.
                 let tone = lerp(f_cur.tone, f_next.tone);
                 let tone_inc = lerp(f_cur.tone_hz, f_next.tone_hz).clamp(100.0, 6000.0) * inv_fs;
-
-                if f2 < f1 + 170.0 {
-                    f2 = f1 + 170.0;
-                }
-                if f3 < f2 + 210.0 {
-                    f3 = f2 + 210.0;
-                }
-                // Widen F1 when the second harmonic of a high voice lands on it (avoids hollow
-                // formant whistles).
-                if f0 > 135.0 {
-                    let h_dist = (f1 - f0 * 2.0).abs();
-                    if h_dist < 110.0 {
-                        b1 += (110.0 - h_dist) * 1.15;
-                    }
-                }
-
-                let r1 = (-PI * b1 * inv_fs).exp();
-                let b1c = 2.0 * r1 * (TAU * f1 * inv_fs).cos();
-                let c1c = -r1 * r1;
-                let a1c = 1.0 - b1c - c1c;
-                // The same resonance while the glottis is open: the airway below it loads the
-                // tract, so F1 is damped (and a little higher) for part of every cycle.
-                let sti_w = if sti_bw > 0.0 || sti_f1 > 0.0 { clamp(av / 0.3, 0.0, 1.0) } else { 0.0 };
-                let r1o = (-PI * (b1 + sti_bw) * inv_fs).exp();
-                let b1o = 2.0 * r1o * (TAU * f1 * (1.0 + sti_f1) * inv_fs).cos();
-                let c1o = -r1o * r1o;
-
-                let r2 = (-PI * b2 * inv_fs).exp();
-                let b2c = 2.0 * r2 * (TAU * f2 * inv_fs).cos();
-                let c2c = -r2 * r2;
-                let a2c = 1.0 - b2c - c2c;
-
-                let r3 = (-PI * b3 * inv_fs).exp();
-                let b3c = 2.0 * r3 * (TAU * f3 * inv_fs).cos();
-                let c3c = -r3 * r3;
-                let a3c = 1.0 - b3c - c3c;
-
-                // Nasal coupling: a pole at ~270 Hz (the nasal murmur) paired with a zero. With
-                // the velum closed the zero sits on the pole and cancels it; as the velum opens
-                // the zero slides up toward F1, hollowing it out.
-                let nas = clamp(nasal, 0.0, 1.0);
-                let f_zero = fnp + nas * (clamp(fnz, fnp, 1200.0) - fnp);
-                let nz_b1 = -2.0 * r_np * (TAU * f_zero * inv_fs).cos();
-                let nz_b2 = r_np * r_np;
-                let nz_norm = (1.0 + np_a1 + np_a2) / (1.0 + nz_b1 + nz_b2);
 
                 let has_fric = af > 0.0005
                     || s.fr1_y1.abs() > 0.0001
                     || s.fr1_y2.abs() > 0.0001
                     || s.fr2_y1.abs() > 0.0001
                     || s.fr2_y2.abs() > 0.0001;
-                let (mut rf1, mut bf1, mut cf1, mut gf1) = (0.0, 0.0, 0.0, 0.0);
-                let (mut rf2, mut bf2, mut cf2, mut gf2) = (0.0, 0.0, 0.0, 0.0);
-                let (mut hp_on, mut hp_b0, mut hp_a1, mut hp_a2) = (false, 0.0, 0.0, 0.0);
-                let mut lp: Option<[(f64, f64, f64); 2]> = None;
-                if has_fric {
+                if has_fric && (!fric_coeff_valid || !same_fric_f) {
                     let fr_f1 = lerp(f_cur.fric_f1, f_next.fric_f1);
                     let fr_b1 = lerp(f_cur.fric_b1, f_next.fric_b1);
                     let fr_f2 = lerp(f_cur.fric_f2, f_next.fric_f2);
@@ -1565,13 +1716,18 @@ impl Renderer {
                         (false, true) => f_next.fric_lp,
                         (false, false) => 0.0,
                     };
-                    if lp_hz > 0.0 {
+                    lp = if lp_hz > 0.0 {
                         let w0 = TAU * clamp(lp_hz, 300.0, 10500.0) * inv_fs;
-                        lp = Some([low_pass(w0, 0.5412), low_pass(w0, 1.3066)]);
-                    }
+                        Some([low_pass(w0, 0.5412), low_pass(w0, 1.3066)])
+                    } else {
+                        None
+                    };
+                    fric_coeff_valid = true;
+                } else if !has_fric {
+                    lp = None;
                 }
                 if lp.is_none() {
-                    s.flp = [0.0; 4];
+                    s.flp = [[0.0; 2]; 2];
                 }
 
                 // Laryngeal micro-flutter, vibrato, jitter and shimmer.
@@ -1591,16 +1747,216 @@ impl Renderer {
                 if s.vib_phase >= 1.0 {
                     s.vib_phase -= 1.0;
                 }
-
-                let flutter = (0.0052 * (TAU * s.flt_phase1).sin()
-                    + 0.0034 * (TAU * s.flt_phase2).sin()
-                    + 0.0020 * (TAU * s.flt_phase3).sin())
-                    * flutter_scale;
-                let vib_mod = vibrato_depth * (TAU * s.vib_phase).sin();
                 s.rng = xorshift(s.rng);
                 let r_norm = (s.rng & 0x7fff_ffff) as f64 * 4.65661287e-10 - 0.5;
                 s.jitter_walk = s.jitter_walk * 0.9487 + r_norm * 0.7071 * (0.0035 + roughness * 0.032);
                 s.shimmer_walk = s.shimmer_walk * 0.9487 + r_norm * 0.7071 * (0.015 + roughness * 0.14);
+
+                let voiced_drive = av > 1e-6 || ah > 1e-6 || avb > 1e-6;
+                if voiced_drive {
+                    s.voiced_quiet = false;
+                    frame_had_voiced_drive = true;
+                }
+
+                // Fast path for pure voiceless obstruents and pauses once the vocal tract has decayed.
+                if s.voiced_quiet && !has_larynx {
+                    let f0 = lerp(f_cur.f0, f_next.f0);
+                    let sin_flt1 = (TAU * s.flt_phase1).sin();
+                    let sin_flt2 = (TAU * s.flt_phase2).sin();
+                    let flutter = (0.0052 * sin_flt1
+                        + 0.0034 * sin_flt2
+                        + 0.0020 * (TAU * s.flt_phase3).sin())
+                        * flutter_scale;
+                    let vib_mod = if vibrato_depth > 0.0 {
+                        vibrato_depth * (TAU * s.vib_phase).sin()
+                    } else {
+                        0.0
+                    };
+                    let inst_f0 = clamp(f0 * (1.0 + flutter + vib_mod + s.jitter_walk), 50.0, 980.0);
+                    let phase_inc = inst_f0 * inv_fs;
+                    let creak = lerp(f_cur.creak, f_next.creak);
+                    let oq_target = if pitch_oq != 0.0 {
+                        let pitch_st = clamp(12.0 * (f0 * inv_base_ref_f0).log2(), -8.0, 8.0);
+                        oq_index(oq_base + pitch_oq * pitch_st)
+                    } else {
+                        oq_index(oq_base)
+                    };
+                    for i in 0..SUBSTEP_SAMPLES {
+                        s.glot_phase += phase_inc * (1.0 - s.sub_harm_toggle * creak * creak_fm) * (1.0 + s.cyc_jit);
+                        if s.glot_phase >= 1.0 {
+                            s.glot_phase -= 1.0;
+                            s.sub_harm_toggle = -s.sub_harm_toggle;
+                            if cyc_jit_sd > 0.0 || cyc_shim_sd > 0.0 || cyc_shape_sd > 0.0 {
+                                let mut draw = || {
+                                    let mut g = 0.0;
+                                    for _ in 0..3 {
+                                        s.rng = xorshift(s.rng);
+                                        g += (s.rng & 0xffff) as f64 * 0.000030517578125 - 1.0;
+                                    }
+                                    g
+                                };
+                                if cyc_jit_sd > 0.0 || cyc_shim_sd > 0.0 {
+                                    s.cyc_jit = draw() * cyc_jit_sd;
+                                    s.cyc_shim = draw() * cyc_shim_sd;
+                                }
+                                if cyc_shape_sd > 0.0 {
+                                    s.cyc_shape = draw() * cyc_shape_sd;
+                                }
+                            }
+                            if s.oq_idx != oq_target {
+                                s.oq_idx = if s.oq_idx < oq_target { s.oq_idx + 1 } else { s.oq_idx - 1 };
+                            }
+                        }
+                        let sub_rough = (roughness - 0.14).max(0.0) * 0.34;
+                        let target_cyc_gain = (1.0 + s.sub_harm_toggle * (sub_rough + creak * creak_am)) * (1.0 + s.cyc_shim);
+                        s.cur_cyc_gain += (target_cyc_gain - s.cur_cyc_gain) * 0.08;
+
+                        let mut fric_out = 0.0;
+                        if has_fric {
+                            s.rng = xorshift(s.rng);
+                            let n1 = (s.rng & 0xffff) as f64 * 0.000030517578125 - 1.0;
+                            s.rng = xorshift(s.rng);
+                            let n2 = (s.rng & 0xffff) as f64 * 0.000030517578125 - 1.0;
+                            let white = (n1 + n2) * 0.5;
+                            let fr_in = white * af + release_click;
+                            release_click = 0.0;
+
+                            let y_fr1 = gf1 * (fr_in - rf1 * s.fr1_x2) + bf1 * s.fr1_y1 + cf1 * s.fr1_y2;
+                            s.fr1_x2 = s.fr1_x1;
+                            s.fr1_x1 = fr_in;
+                            s.fr1_y2 = s.fr1_y1;
+                            s.fr1_y1 = y_fr1;
+
+                            let y_fr2 = gf2 * (fr_in - rf2 * s.fr2_x2) + bf2 * s.fr2_y1 + cf2 * s.fr2_y2;
+                            s.fr2_x2 = s.fr2_x1;
+                            s.fr2_x1 = fr_in;
+                            s.fr2_y2 = s.fr2_y1;
+                            s.fr2_y1 = y_fr2;
+
+                            fric_out = (y_fr1 + y_fr2) * 2.10 * fric_voice_scale;
+                            if hp_on {
+                                for h in &mut s.hp {
+                                    let y = hp_b0 * (fric_out - 2.0 * h[0] + h[1]) - hp_a1 * h[2] - hp_a2 * h[3];
+                                    h[1] = h[0];
+                                    h[0] = fric_out;
+                                    h[3] = h[2];
+                                    h[2] = y;
+                                    fric_out = y;
+                                }
+                            }
+                            if let Some(sections) = &lp {
+                                for (z, &(b0, a1, a2)) in s.flp.iter_mut().zip(sections.iter()) {
+                                    let y = b0 * fric_out + z[0];
+                                    z[0] = 2.0 * b0 * fric_out - a1 * y + z[1];
+                                    z[1] = b0 * fric_out - a2 * y;
+                                    fric_out = y;
+                                }
+                            }
+                        }
+
+                        let mut dry = fric_mix * fric_out;
+                        if tone > 0.0004 {
+                            s.tone_phase += tone_inc;
+                            if s.tone_phase >= 1.0 {
+                                s.tone_phase -= 1.0;
+                            }
+                            s.rng = xorshift(s.rng);
+                            let n = (s.rng & 0xffff) as f64 * 0.000030517578125 - 1.0;
+                            s.tone_drift += (n - s.tone_drift) * 0.0015;
+                            dry += (TAU * s.tone_phase).sin() * tone * 1.6 * (1.0 + 2.5 * s.tone_drift);
+                        }
+                        dry_buf[s_base + i] = dry;
+                    }
+                    continue;
+                }
+
+                if first_voiced_sub > sub {
+                    first_voiced_sub = sub;
+                }
+
+                let f0 = lerp(f_cur.f0, f_next.f0);
+                let f1 = lerp(f_cur.f1, f_next.f1);
+                let mut f2 = lerp(f_cur.f2, f_next.f2);
+                let mut f3 = lerp(f_cur.f3, f_next.f3);
+                if f2 < f1 + 170.0 {
+                    f2 = f1 + 170.0;
+                }
+                if f3 < f2 + 210.0 {
+                    f3 = f2 + 210.0;
+                }
+
+                let sti_w = if sti_bw > 0.0 || sti_f1 > 0.0 { clamp(av / 0.3, 0.0, 1.0) } else { 0.0 };
+                if !voiced_coeff_valid || !same_f1 {
+                    let b1 = lerp(f_cur.b1, f_next.b1);
+                    let r1 = (-PI * b1 * inv_fs).exp();
+                    b1c = 2.0 * r1 * (TAU * f1 * inv_fs).cos();
+                    c1c = -r1 * r1;
+                    a1c = 1.0 - b1c - c1c;
+                    b1o_valid = false;
+                }
+                if sti_w > 0.0 && !b1o_valid {
+                    let b1 = lerp(f_cur.b1, f_next.b1);
+                    let r1o = (-PI * (b1 + sti_bw) * inv_fs).exp();
+                    b1o = 2.0 * r1o * (TAU * f1 * (1.0 + sti_f1) * inv_fs).cos();
+                    c1o = -r1o * r1o;
+                    b1o_valid = true;
+                }
+                if !voiced_coeff_valid || !same_f2 {
+                    let b2 = lerp(f_cur.b2, f_next.b2) * bw2;
+                    let r2 = (-PI * b2 * inv_fs).exp();
+                    b2c = 2.0 * r2 * (TAU * f2 * inv_fs).cos();
+                    c2c = -r2 * r2;
+                    a2c = 1.0 - b2c - c2c;
+                }
+                if !voiced_coeff_valid || !same_f3 {
+                    let b3 = lerp(f_cur.b3, f_next.b3) * bw3;
+                    let r3 = (-PI * b3 * inv_fs).exp();
+                    b3c = 2.0 * r3 * (TAU * f3 * inv_fs).cos();
+                    c3c = -r3 * r3;
+                    a3c = 1.0 - b3c - c3c;
+                }
+                if !voiced_coeff_valid || !same_f4 {
+                    // F4 follows tongue frontness and pitch smoothly at substep rate.
+                    let f4_dyn = clamp(
+                        f4_base
+                            * (1.0
+                                + 0.035 * ((f2 - 1450.0) * 0.001)
+                                + 0.020 * ((f0 - base_ref_f0) * inv_base_ref_f0)),
+                        2550.0,
+                        5050.0,
+                    );
+                    b4c = 2.0 * r4 * (TAU * f4_dyn * inv_fs).cos();
+                    a4c = 1.0 - b4c - c4c;
+                }
+                if !voiced_coeff_valid || !same_nas {
+                    // Nasal coupling: a pole at ~270 Hz (the nasal murmur) paired with a zero. With
+                    // the velum closed the zero sits on the pole and cancels it; as the velum opens
+                    // the zero slides up toward F1, hollowing it out.
+                    let nasal = lerp(f_cur.nasal, f_next.nasal);
+                    let fnz = lerp(f_cur.fnz, f_next.fnz);
+                    let nas = clamp(nasal, 0.0, 1.0);
+                    let f_zero = fnp + nas * (clamp(fnz, fnp, 1200.0) - fnp);
+                    nz_b1 = -2.0 * r_np * (TAU * f_zero * inv_fs).cos();
+                    nz_b2 = r_np * r_np;
+                    nz_norm = (1.0 + np_a1 + np_a2) / (1.0 + nz_b1 + nz_b2);
+                }
+                voiced_coeff_valid = true;
+
+                let oral_seal = lerp(f_cur.oral_seal, f_next.oral_seal);
+                let lax = lerp(f_cur.lax, f_next.lax);
+                let creak = lerp(f_cur.creak, f_next.creak);
+
+                let sin_flt1 = (TAU * s.flt_phase1).sin();
+                let sin_flt2 = (TAU * s.flt_phase2).sin();
+                let flutter = (0.0052 * sin_flt1
+                    + 0.0034 * sin_flt2
+                    + 0.0020 * (TAU * s.flt_phase3).sin())
+                    * flutter_scale;
+                let vib_mod = if vibrato_depth > 0.0 {
+                    vibrato_depth * (TAU * s.vib_phase).sin()
+                } else {
+                    0.0
+                };
 
                 let inst_f0 = clamp(f0 * (1.0 + flutter + vib_mod + s.jitter_walk), 50.0, 980.0);
                 let phase_inc = inst_f0 * inv_fs;
@@ -1611,19 +1967,19 @@ impl Renderer {
                     .iter()
                     .position(|&h| h as f64 <= max_h)
                     .unwrap_or(MIP_HARMONICS.len() - 1);
-                let oq_target = oq_index(oq_base + pitch_oq * clamp(12.0 * (f0 / base_ref_f0).log2(), -8.0, 8.0));
+                let pitch_st = clamp(12.0 * (f0 * inv_base_ref_f0).log2(), -8.0, 8.0);
+                let oq_target = oq_index(oq_base + pitch_oq * pitch_st);
                 let mut modal = pulses.table(s.oq_idx);
-                let mut eg_modal = &modal.eg_modal[level * UG_SIZE..(level + 1) * UG_SIZE];
-                let mut ug_env = &modal.ug_env[..];
-                let eg_warm = &tables.eg_warm[level * UG_SIZE..(level + 1) * UG_SIZE];
-                let eg_lax = &tables.eg_lax[level * UG_SIZE..(level + 1) * UG_SIZE];
+                let mut eg_modal: &[f32; UG_SIZE] = (&modal.eg_modal[level * UG_SIZE..(level + 1) * UG_SIZE]).try_into().unwrap();
+                let mut ug_env: &[f32; UG_SIZE] = (&modal.ug_env[..UG_SIZE]).try_into().unwrap();
+                let eg_warm: &[f32; UG_SIZE] = (&tables.eg_warm[level * UG_SIZE..(level + 1) * UG_SIZE]).try_into().unwrap();
+                let eg_lax: &[f32; UG_SIZE] = (&tables.eg_lax[level * UG_SIZE..(level + 1) * UG_SIZE]).try_into().unwrap();
 
                 // Open-quotient blend: modal <-> warm <-> lax, breathing slowly at 4–7 Hz.
-                let oq_mod = (0.08 * (TAU * s.flt_phase1).sin() + 0.05 * (TAU * s.flt_phase2).sin()) * oq_mod_scale;
+                let oq_mod = (0.08 * sin_flt1 + 0.05 * sin_flt2) * oq_mod_scale;
                 // The voice box: raising the pitch stretches the folds thinner, so they stay
                 // open longer and close more gently (development hooks, per semitone above
                 // the voice's base pitch; see tools/voice_quality.py).
-                let pitch_st = clamp(12.0 * (f0 / base_ref_f0).log2(), -8.0, 8.0);
                 let lax_weight = clamp(lax + (1.0 - av) * 0.35 + pitch_lax * pitch_st + 0.22 * seal_lp * oral_seal, 0.0, 0.92);
                 let rem_weight = 1.0 - lax_weight;
                 let base_warm_frac = warmth * if is_female { 0.76 } else { 0.64 }
@@ -1632,6 +1988,11 @@ impl Renderer {
                     + oq_mod;
                 let dyn_glot_tilt = if glot_tilt > 0.0 || effort_tilt != 0.0 {
                     clamp(glot_tilt - effort_tilt * pitch_st, 0.0, 0.93)
+                } else {
+                    0.0
+                };
+                let tilt_dc_norm = if dyn_glot_tilt > 0.0 && !has_larynx {
+                    (1.0 - dyn_glot_tilt) / (1.0 - glot_shelf_z).max(0.05)
                 } else {
                     0.0
                 };
@@ -1669,10 +2030,13 @@ impl Renderer {
                 } else {
                     (muc_pole, muc_gain)
                 };
+                oral_open_sub[sub] = oral_open_factor;
+                air_open_sub[sub] = air_open;
+                muc_sub[sub] = (cur_muc_p, cur_muc_g);
 
                 let need_noise = ah > 0.0003 || av > 0.12 || has_fric;
 
-                for _ in 0..SUBSTEP_SAMPLES {
+                for i in 0..SUBSTEP_SAMPLES {
                     // 1. Glottal source
                     let (glot_excite, flow_env, chest_in);
                     if let Some(larynx) = larynx.as_deref() {
@@ -1717,8 +2081,8 @@ impl Renderer {
                             if s.oq_idx != oq_target {
                                 s.oq_idx = if s.oq_idx < oq_target { s.oq_idx + 1 } else { s.oq_idx - 1 };
                                 modal = pulses.table(s.oq_idx);
-                                eg_modal = &modal.eg_modal[level * UG_SIZE..(level + 1) * UG_SIZE];
-                                ug_env = &modal.ug_env[..];
+                                eg_modal = (&modal.eg_modal[level * UG_SIZE..(level + 1) * UG_SIZE]).try_into().unwrap();
+                                ug_env = (&modal.ug_env[..UG_SIZE]).try_into().unwrap();
                             }
                         }
 
@@ -1745,10 +2109,9 @@ impl Renderer {
                         chest_in = ug_body[idx0] as f64 * av * s.cur_cyc_gain * 0.50;
                     }
                     let mut voiced_src = glot_excite * voiced_gain;
-                    if dyn_glot_tilt > 0.0 && larynx.is_none() {
+                    if dyn_glot_tilt > 0.0 && !has_larynx {
                         // Pole-zero source shelf: warms F2 while preserving upper-formant harmonics when glot_shelf_z > 0.
-                        let dc_norm = (1.0 - dyn_glot_tilt) / (1.0 - glot_shelf_z).max(0.05);
-                        let y = dyn_glot_tilt * s.tilt_y + dc_norm * (voiced_src - glot_shelf_z * s.tilt_x);
+                        let y = dyn_glot_tilt * s.tilt_y + tilt_dc_norm * (voiced_src - glot_shelf_z * s.tilt_x);
                         s.tilt_x = voiced_src;
                         s.tilt_y = y;
                         voiced_src = y;
@@ -1778,7 +2141,6 @@ impl Renderer {
                             asp_air = (white - s.asp_lp) * ah * asp_hf;
                             let glot_mod = if av > 0.15 { 0.38 + 0.62 * flow_env } else { 1.0 };
                             asp_src = s.asp_lp2 * ah * glot_mod * asp_gain;
-
                         }
 
                         // Band-limited glottal-chink air, gated by the open phase of each cycle.
@@ -1827,7 +2189,7 @@ impl Renderer {
                         glot_total
                     };
 
-                    // 4. Oral cascade F1 -> F5
+                    // 4. Time-varying oral cascade F1 -> F4 + parallel F2/F3 tap
                     let (a1x, b1x, c1x) = if sti_w > 0.0 {
                         let w = flow_env * sti_w;
                         let (b, c) = (b1c + (b1o - b1c) * w, c1c + (c1o - c1c) * w);
@@ -1850,51 +2212,7 @@ impl Renderer {
                     let y4 = a4c * y3 + b4c * s.y4_1 + c4c * s.y4_2;
                     s.y4_2 = s.y4_1;
                     s.y4_1 = y4;
-
-                    let mut y5 = a5c * y4 + b5c * s.y5_1 + c5c * s.y5_2;
-                    s.y5_2 = s.y5_1;
-                    s.y5_1 = y5;
-                    if let Some((a6c, b6c, c6c)) = f6 {
-                        let y6 = a6c * y5 + b6c * s.y6_1 + c6c * s.y6_2;
-                        s.y6_2 = s.y6_1;
-                        s.y6_1 = y6;
-                        y5 = y6;
-                    }
-                    // Air: the resonances above F5/F6, and of those only the top band
-                    let mut air_bypass = 0.0;
-                    if upper_n > 0 {
-                        let mut y_up = y5;
-                        for (k, &(a, b, c)) in upper[..upper_n].iter().enumerate() {
-                            let y = a * y_up + b * s.up_y1[k] + c * s.up_y2[k];
-                            s.up_y2[k] = s.up_y1[k];
-                            s.up_y1[k] = y;
-                            y_up = y;
-                        }
-                        for (k, &(b0, a1, a2)) in upper_hp.iter().enumerate() {
-                            let h = &mut s.up_hp[4 * k..4 * k + 4];
-                            let y = b0 * (y_up - 2.0 * h[0] + h[1]) - a1 * h[2] - a2 * h[3];
-                            h[1] = h[0];
-                            h[0] = y_up;
-                            h[3] = h[2];
-                            h[2] = y;
-                            y_up = y;
-                        }
-                        y5 += y_up * upper_gain * (1.0 - air_after_muc) * air_open;
-                        air_bypass = y_up * upper_gain * air_after_muc * air_open;
-                    }
-
-                    // Piriform-fossa notch (unity pass-band pole-zero pair)
-                    let y_pir = pir_norm * (y5 + pir_b1 * s.pir_x1 + pir_b2 * s.pir_x2)
-                        - pir_a1 * s.pir_y1
-                        - pir_a2 * s.pir_y2;
-                    s.pir_x2 = s.pir_x1;
-                    s.pir_x1 = y5;
-                    s.pir_y2 = s.pir_y1;
-                    s.pir_y1 = y_pir;
-
-                    // +6 dB/oct lip radiation, plus the parallel F2/F3 presence tap
-                    let oral_cascade = (y_pir - s.prev_oral) * 1.58 * oral_open_factor;
-                    s.prev_oral = y_pir;
+                    y_buf[s_base + i] = y4;
 
                     let par_diff = glot_total - s.prev_par_in;
                     s.prev_par_in = glot_total;
@@ -1904,21 +2222,17 @@ impl Renderer {
                     let yp3 = par3_gain * par_diff + b3c * s.p3_1 + c3c * s.p3_2;
                     s.p3_2 = s.p3_1;
                     s.p3_1 = yp3;
-
-                    let oral_raw = oral_cascade + (yp2 - yp3);
-                    s.muc1 = cur_muc_p * s.muc1 + cur_muc_g * oral_raw;
-                    s.muc2 = cur_muc_p * s.muc2 + cur_muc_g * s.muc1;
+                    par_buf[s_base + i] = yp2 - yp3;
 
                     // Chest body + voice bar
                     let y_ch = a_ch * chest_in + b_ch * s.ch1 + c_ch * s.ch2;
                     s.ch2 = s.ch1;
                     s.ch1 = y_ch;
 
-                    // Voicing that continues behind a closed mouth (b, d, g, v, z): only its lowest
-                    // harmonics leak out through the cheeks and throat.
                     let y_vb = avb_c * (glot_excite * avb) + bvb * s.vb1 + cvb * s.vb2;
                     s.vb2 = s.vb1;
                     s.vb1 = y_vb;
+                    aux_buf[s_base + i] = y_ch * chest_mix + y_vb * VOICE_BAR_MIX;
 
                     // 5. Frication and bursts (generated at the lips/teeth, bypassing the tissue low-pass)
                     let mut fric_out = 0.0;
@@ -1942,48 +2256,26 @@ impl Renderer {
 
                         fric_out = (y_fr1 + y_fr2) * 2.10 * fric_voice_scale;
                         if hp_on {
-                            for k in 0..2 {
-                                let (x1, x2) = (s.hp_x[2 * k], s.hp_x[2 * k + 1]);
-                                let (y1, y2) = (s.hp_y[2 * k], s.hp_y[2 * k + 1]);
-                                let y = hp_b0 * (fric_out - 2.0 * x1 + x2) - hp_a1 * y1 - hp_a2 * y2;
-                                s.hp_x[2 * k + 1] = x1;
-                                s.hp_x[2 * k] = fric_out;
-                                s.hp_y[2 * k + 1] = y1;
-                                s.hp_y[2 * k] = y;
+                            for h in &mut s.hp {
+                                let y = hp_b0 * (fric_out - 2.0 * h[0] + h[1]) - hp_a1 * h[2] - hp_a2 * h[3];
+                                h[1] = h[0];
+                                h[0] = fric_out;
+                                h[3] = h[2];
+                                h[2] = y;
                                 fric_out = y;
                             }
                         }
                         if let Some(sections) = &lp {
-                            for (k, &(b0, a1, a2)) in sections.iter().enumerate() {
-                                let y = b0 * fric_out + s.flp[2 * k];
-                                s.flp[2 * k] = 2.0 * b0 * fric_out - a1 * y + s.flp[2 * k + 1];
-                                s.flp[2 * k + 1] = b0 * fric_out - a2 * y;
+                            for (z, &(b0, a1, a2)) in s.flp.iter_mut().zip(sections.iter()) {
+                                let y = b0 * fric_out + z[0];
+                                z[0] = 2.0 * b0 * fric_out - a1 * y + z[1];
+                                z[1] = b0 * fric_out - a2 * y;
                                 fric_out = y;
                             }
                         }
                     }
 
-                    // Mix, a whisper of early room reflection, DC blocker, soft limiter
-                    // Everything that came through the throat gets the voice's tone curve;
-                    // noise made at the lips and teeth does not.
-                    let mut voiced_out = s.muc2 + air_bypass + y_ch * chest_mix + y_vb * VOICE_BAR_MIX;
-                    if let Some(bands) = &tone_eq {
-                        for (k, c) in bands.iter().enumerate() {
-                            let y = c[0] * voiced_out + s.eq_z1[k];
-                            s.eq_z1[k] = c[1] * voiced_out - c[3] * y + s.eq_z2[k];
-                            s.eq_z2[k] = c[2] * voiced_out - c[4] * y;
-                            voiced_out = y;
-                        }
-                    }
-                    if let Some(secs) = &ap_voiced {
-                        for (k, &(b0, b1)) in secs.iter().enumerate() {
-                            let y = b0 * voiced_out + s.ap_z[2 * k];
-                            s.ap_z[2 * k] = b1 * (voiced_out - y) + s.ap_z[2 * k + 1];
-                            s.ap_z[2 * k + 1] = voiced_out - b0 * y;
-                            voiced_out = y;
-                        }
-                    }
-                    let mut dry = voiced_out + fric_mix * (fric_out + asp_air + top_out * air_open);
+                    let mut dry = fric_mix * (fric_out + asp_air + top_out * air_open);
                     if tone > 0.0004 {
                         s.tone_phase += tone_inc;
                         if s.tone_phase >= 1.0 {
@@ -1995,14 +2287,248 @@ impl Renderer {
                         s.tone_drift += (n - s.tone_drift) * 0.0015;
                         dry += (TAU * s.tone_phase).sin() * tone * 1.6 * (1.0 + 2.5 * s.tone_drift);
                     }
-                    let mut studio_sig = dry;
-                    if room_on {
-                        studio_sig += self.room.process(studio_sig);
-                    }
+                    dry_buf[s_base + i] = dry;
+                }
+            }
 
-                    let clean = studio_sig - s.dc_x1 + 0.993 * s.dc_y1;
-                    s.dc_x1 = studio_sig;
-                    s.dc_y1 = clean;
+            // Pass 2: Static vocal-tract tail (F5 -> F6 -> air -> piriform -> lip rad -> mucosa
+            // -> tone_eq -> ap_voiced), processed one filter at a time across the active voiced span.
+            if first_voiced_sub < n_substeps {
+                let v_start = first_voiced_sub * SUBSTEP_SAMPLES;
+                let y_slice = &mut y_buf[v_start..];
+
+                // F5 (+ F6 fused when present)
+                if let Some((a6c, b6c, c6c)) = f6 {
+                    let (mut z51, mut z52) = (s.y5_1, s.y5_2);
+                    let (mut z61, mut z62) = (s.y6_1, s.y6_2);
+                    for x in y_slice.iter_mut() {
+                        let y5 = a5c * *x + b5c * z51 + c5c * z52;
+                        z52 = z51;
+                        z51 = y5;
+                        let y6 = a6c * y5 + b6c * z61 + c6c * z62;
+                        z62 = z61;
+                        z61 = y6;
+                        *x = y6;
+                    }
+                    s.y5_1 = z51;
+                    s.y5_2 = z52;
+                    s.y6_1 = z61;
+                    s.y6_2 = z62;
+                } else {
+                    let (mut z1, mut z2) = (s.y5_1, s.y5_2);
+                    for x in y_slice.iter_mut() {
+                        let y = a5c * *x + b5c * z1 + c5c * z2;
+                        z2 = z1;
+                        z1 = y;
+                        *x = y;
+                    }
+                    s.y5_1 = z1;
+                    s.y5_2 = z2;
+                }
+                // Air: upper resonators (fused 2-stage) + 4-stage DF2T high-pass (fused 2-stage)
+                if upper_n > 0 {
+                    let mut up_buf = [0.0f64; SAMPLES_PER_FRAME];
+                    let up_slice = &mut up_buf[v_start..];
+                    up_slice.copy_from_slice(y_slice);
+                    let mut k = 0usize;
+                    while k + 1 < upper_n {
+                        let (a0, b0, c0) = upper[k];
+                        let (a1, b1, c1) = upper[k + 1];
+                        let (mut z01, mut z02) = (s.up_y1[k], s.up_y2[k]);
+                        let (mut z11, mut z12) = (s.up_y1[k + 1], s.up_y2[k + 1]);
+                        for x in up_slice.iter_mut() {
+                            let y0 = a0 * *x + b0 * z01 + c0 * z02;
+                            z02 = z01;
+                            z01 = y0;
+                            let y1 = a1 * y0 + b1 * z11 + c1 * z12;
+                            z12 = z11;
+                            z11 = y1;
+                            *x = y1;
+                        }
+                        s.up_y1[k] = z01;
+                        s.up_y2[k] = z02;
+                        s.up_y1[k + 1] = z11;
+                        s.up_y2[k + 1] = z12;
+                        k += 2;
+                    }
+                    if k < upper_n {
+                        let (a, b, c) = upper[k];
+                        let (mut z1, mut z2) = (s.up_y1[k], s.up_y2[k]);
+                        for x in up_slice.iter_mut() {
+                            let y = a * *x + b * z1 + c * z2;
+                            z2 = z1;
+                            z1 = y;
+                            *x = y;
+                        }
+                        s.up_y1[k] = z1;
+                        s.up_y2[k] = z2;
+                    }
+                    for pair in 0..2 {
+                        let h0 = pair * 2;
+                        let h1 = h0 + 1;
+                        let (b00, a01, a02) = upper_hp[h0];
+                        let (b10, a11, a12) = upper_hp[h1];
+                        let b01 = -2.0 * b00;
+                        let b11 = -2.0 * b10;
+                        let (mut s00, mut s01) = (s.up_hp[h0][0], s.up_hp[h0][1]);
+                        let (mut s10, mut s11) = (s.up_hp[h1][0], s.up_hp[h1][1]);
+                        for x in up_slice.iter_mut() {
+                            let inp = *x;
+                            let y0 = b00 * inp + s00;
+                            s00 = b01 * inp - a01 * y0 + s01;
+                            s01 = b00 * inp - a02 * y0;
+                            let y1 = b10 * y0 + s10;
+                            s10 = b11 * y0 - a11 * y1 + s11;
+                            s11 = b10 * y0 - a12 * y1;
+                            *x = y1;
+                        }
+                        s.up_hp[h0] = [s00, s01];
+                        s.up_hp[h1] = [s10, s11];
+                    }
+                    let in_base = upper_gain * (1.0 - air_after_muc);
+                    let out_base = upper_gain * air_after_muc;
+                    for sub in first_voiced_sub..n_substeps {
+                        let sb = sub * SUBSTEP_SAMPLES;
+                        let air_open = air_open_sub[sub];
+                        let g_in = in_base * air_open;
+                        let g_out = out_base * air_open;
+                        for idx in sb..sb + SUBSTEP_SAMPLES {
+                            let u = up_buf[idx];
+                            y_buf[idx] += u * g_in;
+                            aux_buf[idx] += u * g_out;
+                        }
+                    }
+                }
+                // Piriform-fossa notch
+                {
+                    let (mut x1, mut x2, mut y1, mut y2) = (s.pir_x1, s.pir_x2, s.pir_y1, s.pir_y2);
+                    for x in y_buf[v_start..].iter_mut() {
+                        let inp = *x;
+                        let y = pir_norm * (inp + pir_b1 * x1 + pir_b2 * x2) - pir_a1 * y1 - pir_a2 * y2;
+                        x2 = x1;
+                        x1 = inp;
+                        y2 = y1;
+                        y1 = y;
+                        *x = y;
+                    }
+                    s.pir_x1 = x1;
+                    s.pir_x2 = x2;
+                    s.pir_y1 = y1;
+                    s.pir_y2 = y2;
+                }
+                // Lip radiation (+6 dB/oct) + parallel tap + mucosa two-pole low-pass + chest/vb/air_bypass
+                {
+                    let mut prev_oral = s.prev_oral;
+                    let (mut m1, mut m2) = (s.muc1, s.muc2);
+                    for sub in first_voiced_sub..n_substeps {
+                        let sb = sub * SUBSTEP_SAMPLES;
+                        let rad_g = 1.58 * oral_open_sub[sub];
+                        let (mp, mg) = muc_sub[sub];
+                        for idx in sb..sb + SUBSTEP_SAMPLES {
+                            let y_pir = y_buf[idx];
+                            let oral_raw = (y_pir - prev_oral) * rad_g + par_buf[idx];
+                            prev_oral = y_pir;
+                            m1 = mp * m1 + mg * oral_raw;
+                            m2 = mp * m2 + mg * m1;
+                            y_buf[idx] = m2 + aux_buf[idx];
+                        }
+                    }
+                    s.prev_oral = prev_oral;
+                    s.muc1 = m1;
+                    s.muc2 = m2;
+                }
+                // Tone equalizer (fused 2 biquads per pass over active voiced span)
+                if tone_eq_n > 0 {
+                    let v_slice = &mut y_buf[v_start..];
+                    let mut k = 0usize;
+                    while k + 1 < tone_eq_n {
+                        let c0 = tone_eq[k];
+                        let c1 = tone_eq[k + 1];
+                        let (mut z00, mut z01) = (s.eq_z[k][0], s.eq_z[k][1]);
+                        let (mut z10, mut z11) = (s.eq_z[k + 1][0], s.eq_z[k + 1][1]);
+                        for x in v_slice.iter_mut() {
+                            let inp = *x;
+                            let y0 = c0[0] * inp + z00;
+                            z00 = c0[1] * inp - c0[3] * y0 + z01;
+                            z01 = c0[2] * inp - c0[4] * y0;
+                            let y1 = c1[0] * y0 + z10;
+                            z10 = c1[1] * y0 - c1[3] * y1 + z11;
+                            z11 = c1[2] * y0 - c1[4] * y1;
+                            *x = y1;
+                        }
+                        s.eq_z[k] = [z00, z01];
+                        s.eq_z[k + 1] = [z10, z11];
+                        k += 2;
+                    }
+                    if k < tone_eq_n {
+                        let c = tone_eq[k];
+                        let (mut z0, mut z1) = (s.eq_z[k][0], s.eq_z[k][1]);
+                        for x in v_slice.iter_mut() {
+                            let inp = *x;
+                            let y = c[0] * inp + z0;
+                            z0 = c[1] * inp - c[3] * y + z1;
+                            z1 = c[2] * inp - c[4] * y;
+                            *x = y;
+                        }
+                        s.eq_z[k] = [z0, z1];
+                    }
+                }
+                // Phase-dispersion all-pass chain (fused 2 stages per pass)
+                if let Some(secs) = &ap_voiced {
+                    let v_slice = &mut y_buf[v_start..];
+                    let mut k = 0usize;
+                    while k + 1 < secs.len() {
+                        let (b00, b01) = secs[k];
+                        let (b10, b11) = secs[k + 1];
+                        let (mut z00, mut z01) = (s.ap_z[k][0], s.ap_z[k][1]);
+                        let (mut z10, mut z11) = (s.ap_z[k + 1][0], s.ap_z[k + 1][1]);
+                        for x in v_slice.iter_mut() {
+                            let inp = *x;
+                            let y0 = b00 * inp + z00;
+                            z00 = b01 * (inp - y0) + z01;
+                            z01 = inp - b00 * y0;
+                            let y1 = b10 * y0 + z10;
+                            z10 = b11 * (y0 - y1) + z11;
+                            z11 = y0 - b10 * y1;
+                            *x = y1;
+                        }
+                        s.ap_z[k] = [z00, z01];
+                        s.ap_z[k + 1] = [z10, z11];
+                        k += 2;
+                    }
+                    if k < secs.len() {
+                        let (b0, b1) = secs[k];
+                        let (mut z0, mut z1) = (s.ap_z[k][0], s.ap_z[k][1]);
+                        for x in v_slice.iter_mut() {
+                            let inp = *x;
+                            let y = b0 * inp + z0;
+                            z0 = b1 * (inp - y) + z1;
+                            z1 = inp - b0 * y;
+                            *x = y;
+                        }
+                        s.ap_z[k] = [z0, z1];
+                    }
+                }
+                for idx in v_start..SAMPLES_PER_FRAME {
+                    dry_buf[idx] += y_buf[idx];
+                }
+                if !frame_had_voiced_drive && !has_larynx && s.voiced_is_silent(tone_eq_n) {
+                    s.clear_voiced();
+                }
+            }
+
+            // Pass 3: Blocked room tail + DC blocker + soft limiter
+            if room_on {
+                self.room.add_frame(&mut dry_buf);
+            }
+            let mut frame_sq_sum = 0.0f64;
+            {
+                let (mut dc_x1, mut dc_y1) = (s.dc_x1, s.dc_y1);
+                let out_slice = &mut out[write_idx..write_idx + SAMPLES_PER_FRAME];
+                for (dst, &studio_sig) in out_slice.iter_mut().zip(dry_buf.iter()) {
+                    let clean = studio_sig - dc_x1 + 0.993 * dc_y1;
+                    dc_x1 = studio_sig;
+                    dc_y1 = clean;
 
                     let mut v = clean * out_gain;
                     if v > 0.72 {
@@ -2012,12 +2538,13 @@ impl Renderer {
                         let ex = -v - 0.72;
                         v = -0.72 - 0.24 * (ex / (0.28 + ex));
                     }
-
-                    out[write_idx] = v as f32;
-                    write_idx += 1;
+                    *dst = v as f32;
                     frame_sq_sum += v * v;
                 }
+                s.dc_x1 = dc_x1;
+                s.dc_y1 = dc_y1;
             }
+            write_idx += SAMPLES_PER_FRAME;
 
             if is_real_frame {
                 let raw_rms = (frame_sq_sum / SAMPLES_PER_FRAME as f64).sqrt();

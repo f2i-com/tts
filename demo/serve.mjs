@@ -18,6 +18,8 @@ const types = {
   ".wav": "audio/wav",
   ".txt": "text/plain; charset=utf-8",
   ".dict": "text/plain; charset=utf-8",
+  ".ttso": "application/octet-stream",
+  ".ttsn": "application/octet-stream",
 };
 
 function makeServer() {

@@ -312,6 +312,10 @@ fn emit_word(tok: &str, mixed_case_text: bool, lex: &Lexicon, out: &mut String) 
             out.push_str("et cetera");
             return;
         }
+        "vs" => {
+            out.push_str("versus");
+            return;
+        }
         _ => {}
     }
     match tok {
@@ -342,6 +346,32 @@ fn emit_word(tok: &str, mixed_case_text: bool, lex: &Lexicon, out: &mut String) 
     {
         out.push_str(&spell_letters(&lower));
         return;
+    }
+    // CamelCase word ending in a short all-caps acronym ("OpenAI", "FastAPI", "MySQL", "WebGPU").
+    if mixed_case_text && tok.len() >= 4 && !lex.contains(&lower) {
+        let b = tok.as_bytes();
+        let tail_start = b.len() - b.iter().rev().take_while(|c| c.is_ascii_uppercase()).count();
+        let tail_len = b.len() - tail_start;
+        if tail_start >= 2
+            && (2..=4).contains(&tail_len)
+            && b[tail_start - 1].is_ascii_lowercase()
+        {
+            let head = &tok[..tail_start];
+            let tail = &tok[tail_start..];
+            let tail_lower = tail.to_ascii_lowercase();
+            let known_acronym = matches!(
+                tail,
+                "AI" | "API" | "GPU" | "URL" | "OS" | "CLI" | "GUI" | "UX" | "UI" | "IO"
+                    | "ID" | "IP" | "ML" | "VR" | "AR" | "XR" | "DB" | "JS" | "TS"
+                    | "IPA" | "TTS"
+            );
+            if known_acronym || (!lex.contains(&tail_lower) && (tail_len <= 3 || !has_vowel_letter(&tail_lower))) {
+                emit_word(head, mixed_case_text, lex, out);
+                out.push(' ');
+                emit_word(tail, mixed_case_text, lex, out);
+                return;
+            }
+        }
     }
     out.push_str(tok);
 }
@@ -465,6 +495,7 @@ fn unit_words(unit: &str, attached: bool) -> Option<(&'static str, &'static str)
         "mph" => ("mile per hour", "miles per hour"),
         "kph" | "kmh" => ("kilometer per hour", "kilometers per hour"),
         "ft" => ("foot", "feet"),
+        "in" if attached => ("inch", "inches"),
         "min" | "mins" => ("minute", "minutes"),
         "sec" | "secs" => ("second", "seconds"),
         "ms" => ("millisecond", "milliseconds"),
@@ -531,7 +562,7 @@ const REGNAL: [&str; 34] = [
 ];
 
 /// Titles and other abbreviations written with a full stop. (word, spoken, comes before a name)
-const ABBREVIATIONS: [(&str, &str, bool); 30] = [
+const ABBREVIATIONS: [(&str, &str, bool); 33] = [
     ("mr", "mister", true),
     ("mrs", "missus", true),
     ("ms", "miss", true),
@@ -557,7 +588,10 @@ const ABBREVIATIONS: [(&str, &str, bool); 30] = [
     ("approx", "approximately", true),
     ("jan", "january", false),
     ("feb", "february", false),
+    ("mar", "march", false),
+    ("apr", "april", false),
     ("aug", "august", false),
+    ("sep", "september", false),
     ("sept", "september", false),
     ("oct", "october", false),
     ("nov", "november", false),
@@ -731,6 +765,43 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
                     continue;
                 }
             }
+            // Numeric ranges: "10-20", "2020-2025", "9-5", "10–20"
+            if e1 < n && matches!(chars[e1], '-' | '\u{2013}') && digit_at(e1 + 1) {
+                let e2 = digits_from(e1 + 1);
+                let s1 = text(i, e1);
+                let s2 = text(e1 + 1, e2);
+                let zero_padded = |s: &str| s.len() > 1 && s.starts_with('0');
+                let has_decimal = e2 < n && chars[e2] == '.' && digit_at(e2 + 1);
+                if after_ok(e2) && !has_decimal && !zero_padded(&s1) && !zero_padded(&s2) {
+                    if let (Ok(a), Ok(b)) = (s1.parse::<u64>(), s2.parse::<u64>()) {
+                        if a < b || (a <= 12 && b <= 12 && a != b) {
+                            out.push_str(&integer_spoken(&s1, true));
+                            out.push_str(" to ");
+                            out.push_str(&integer_spoken(&s2, true));
+                            i = e2;
+                            number_mark = Some((out.trim_end().len(), false));
+                            let mut k = i;
+                            while k < n && chars[k] == ' ' {
+                                k += 1;
+                            }
+                            if k < n && chars[k] == '\u{00b0}' {
+                                out.push_str(" degrees");
+                                i = k + 1;
+                                let scale = if i < n && !(i + 1 < n && chars[i + 1].is_ascii_alphanumeric()) { chars[i] } else { ' ' };
+                                match scale {
+                                    'C' => out.push_str(" celsius"),
+                                    'F' => out.push_str(" fahrenheit"),
+                                    _ => {}
+                                }
+                                if matches!(scale, 'C' | 'F') {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
         }
 
         if c.is_ascii_digit() {
@@ -790,6 +861,37 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
                     out.push_str(&tok);
                 } else {
                     emit_mixed(&tok, mixed_case_text, lex, &mut out);
+                    // Compound slash rate units glued to a number: "120km/h", "10m/s", "50MB/s"
+                    if i + 1 < n && chars[i] == '/' && !(i + 2 < n && chars[i + 2].is_ascii_alphanumeric()) {
+                        let lower_tok = tok.to_ascii_lowercase();
+                        let per = match chars[i + 1].to_ascii_lowercase() {
+                            'h' if lower_tok.ends_with("km") || lower_tok.ends_with("mi") => Some(" per hour"),
+                            's' if lower_tok.ends_with("kb")
+                                || lower_tok.ends_with("mb")
+                                || lower_tok.ends_with("gb")
+                                || lower_tok.ends_with("tb")
+                                || lower_tok.ends_with("km")
+                                || (lower_tok.ends_with('m')
+                                    && lower_tok.len() >= 2
+                                    && lower_tok.as_bytes()[lower_tok.len() - 2].is_ascii_digit()) =>
+                            {
+                                if lower_tok.ends_with('m') && !lower_tok.ends_with("km") {
+                                    // Replace trailing " m" from emit_mixed with "meter(s)"
+                                    let num_part = &lower_tok[..lower_tok.len() - 1];
+                                    if out.ends_with(" m") || out.ends_with(" M") {
+                                        out.truncate(out.len() - 2);
+                                        out.push_str(if num_part == "1" { " meter" } else { " meters" });
+                                    }
+                                }
+                                Some(" per second")
+                            }
+                            _ => None,
+                        };
+                        if let Some(suffix) = per {
+                            out.push_str(suffix);
+                            i += 2;
+                        }
+                    }
                 }
                 continue;
             }
@@ -797,12 +899,12 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
             // "e.g." / "i.e."
             if tok.len() == 1 {
                 if tok.eq_ignore_ascii_case("e") && starts_with_ci(&chars, i, ".g.") {
-                    out.push_str("for example,");
+                    out.push_str(if chars.get(i + 3) == Some(&',') { "for example" } else { "for example," });
                     i += 3;
                     continue;
                 }
                 if tok.eq_ignore_ascii_case("i") && starts_with_ci(&chars, i, ".e.") {
-                    out.push_str("that is,");
+                    out.push_str(if chars.get(i + 3) == Some(&',') { "that is" } else { "that is," });
                     i += 3;
                     continue;
                 }
@@ -838,15 +940,44 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
                 i += 3;
                 continue;
             }
-            // 5 km, 3 GB: a unit after a number
+            // 5 km, 3 GB, 2.4GHz: a unit after a number
             if let Some((mark, one)) = number_mark {
                 if !user_word && fresh(&out, mark) {
+                    let attached = start > 0 && chars[start - 1].is_ascii_digit();
                     // "9 am": the letters, not the verb
                     if lower == "am" || lower == "pm" {
+                        if !out.ends_with(' ') {
+                            out.push(' ');
+                        }
                         out.push_str(if lower == "am" { "ay em" } else { "pee em" });
                         continue;
                     }
-                    if let Some((single, many)) = unit_words(&tok, false) {
+                    // Compound slash units after a number: "120 km/h", "9.8 m/s", "2.5 GB/s"
+                    if i + 1 < n && chars[i] == '/' && !(i + 2 < n && chars[i + 2].is_ascii_alphanumeric()) {
+                        let slash_unit = match (lower.as_str(), chars[i + 1].to_ascii_lowercase()) {
+                            ("km", 'h') => Some(("kilometer per hour", "kilometers per hour")),
+                            ("mi", 'h') => Some(("mile per hour", "miles per hour")),
+                            ("m", 's') => Some(("meter per second", "meters per second")),
+                            ("km", 's') => Some(("kilometer per second", "kilometers per second")),
+                            ("kb", 's') => Some(("kilobyte per second", "kilobytes per second")),
+                            ("mb", 's') => Some(("megabyte per second", "megabytes per second")),
+                            ("gb", 's') => Some(("gigabyte per second", "gigabytes per second")),
+                            ("tb", 's') => Some(("terabyte per second", "terabytes per second")),
+                            _ => None,
+                        };
+                        if let Some((single, many)) = slash_unit {
+                            if !out.ends_with(' ') {
+                                out.push(' ');
+                            }
+                            out.push_str(if one { single } else { many });
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    if let Some((single, many)) = unit_words(&tok, attached) {
+                        if !out.ends_with(' ') {
+                            out.push(' ');
+                        }
                         out.push_str(if one { single } else { many });
                         if next_is_dot && tok.len() <= 4 && lower != "min" && i + 1 < n && chars[i + 1] == ' ' && i + 2 < n && chars[i + 2].is_ascii_lowercase() {
                             i += 1; // "5 ft. long"
@@ -902,10 +1033,11 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
                     // (written with a capital, or all lower case for "vs." and "approx.")
                     let titled = tok.chars().next().is_some_and(|f| f.is_ascii_uppercase()) || matches!(lower.as_str(), "vs" | "approx");
                     let month = MONTHS.contains(&spoken);
-                    if titled && (!month || after.is_ascii_digit()) {
+                    let month_ok = !month || lower != "mar" || after.is_ascii_digit() || after == ',';
+                    if titled && month_ok {
                         out.push_str(spoken);
                         // a trailing abbreviation may also end the sentence: keep that stop
-                        if leading || month || !(after.is_ascii_uppercase() || after == '\n') {
+                        if leading || (month && (after.is_ascii_digit() || after == ',')) || !(after.is_ascii_uppercase() || after == '\n') {
                             i += 1;
                         }
                         word_mark = Some((out.trim_end().len(), spoken.to_string(), true));
@@ -979,43 +1111,159 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
                 out.push_str(part);
                 out.push(' ');
             }
-            '$' | '£' | '€' if next_is_digit => {
-                if let Some(num) = scan_number(&chars, i + 1) {
-                    let (one, many, small_one, small_many) = match c {
-                        '$' => ("dollar", "dollars", " cent", " cents"),
-                        '£' => ("pound", "pounds", " penny", " pence"),
-                        _ => ("euro", "euros", " cent", " cents"),
+            '$' | '£' | '€' | '¥' if next_is_digit => {
+                // Scan digits, thousands groups and optional decimal, allowing a scale suffix
+                // ("$1.5M", "$50K", "$2.3B", "$1.5 million") right after.
+                let mut cur = i + 1;
+                while cur < n && chars[cur].is_ascii_digit() {
+                    cur += 1;
+                }
+                let mut int_digits: String = chars[i + 1..cur].iter().collect();
+                let mut grouped = false;
+                if int_digits.len() <= 3 {
+                    while cur + 3 < n
+                        && chars[cur] == ','
+                        && chars[cur + 1..cur + 4].iter().all(|ch| ch.is_ascii_digit())
+                        && !(cur + 4 < n && chars[cur + 4].is_ascii_alphanumeric())
+                    {
+                        int_digits.extend(chars[cur + 1..cur + 4].iter());
+                        cur += 4;
+                        grouped = true;
+                    }
+                }
+                let mut frac = Vec::new();
+                while cur + 1 < n && chars[cur] == '.' && chars[cur + 1].is_ascii_digit() {
+                    let fs = cur + 1;
+                    let mut j = fs;
+                    while j < n && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    frac.push(chars[fs..j].iter().collect());
+                    cur = j;
+                }
+                let attached_scale = if cur < n && !(cur + 1 < n && chars[cur + 1].is_ascii_alphanumeric()) {
+                    match chars[cur] {
+                        'k' | 'K' => Some(("thousand", cur + 1)),
+                        'm' | 'M' => Some(("million", cur + 1)),
+                        'b' | 'B' => Some(("billion", cur + 1)),
+                        't' | 'T' => Some(("trillion", cur + 1)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let glued_other_letter = attached_scale.is_none() && cur < n && chars[cur].is_ascii_alphabetic();
+                if !glued_other_letter {
+                    let num = Number {
+                        int_digits,
+                        grouped,
+                        frac,
+                        end: cur,
                     };
-                    let whole: u64 = num.int_digits.parse().unwrap_or(2);
-                    let cents = if num.frac.len() == 1 && num.frac[0].len() == 2 {
-                        num.frac[0].parse::<u64>().ok()
+                    let spaced_scale = if attached_scale.is_none() {
+                        let mut ws = num.end;
+                        while ws < n && chars[ws] == ' ' {
+                            ws += 1;
+                        }
+                        if ws > num.end {
+                            ["thousand", "million", "billion", "trillion"]
+                                .into_iter()
+                                .find_map(|w| {
+                                    let end = ws + w.len();
+                                    let boundary = chars.get(end).is_none_or(|ch| !ch.is_ascii_alphanumeric());
+                                    (starts_with_ci(&chars, ws, w) && boundary).then_some((w, end))
+                                })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
-                    match cents {
-                        Some(cv) => {
-                            out.push_str(&integer_spoken(&num.int_digits, false));
-                            out.push(' ');
-                            out.push_str(if whole == 1 { one } else { many });
-                            if cv > 0 {
-                                out.push_str(" and ");
+                    let (one, many, small_one, small_many) = match c {
+                        '$' => ("dollar", "dollars", " cent", " cents"),
+                        '£' => ("pound", "pounds", " penny", " pence"),
+                        '¥' => ("yen", "yen", "", ""),
+                        _ => ("euro", "euros", " cent", " cents"),
+                    };
+                    let whole: u64 = num.int_digits.parse().unwrap_or(2);
+                    let currency_num = |num: &Number| {
+                        let mut s = integer_spoken(&num.int_digits, false);
+                        for f in &num.frac {
+                            s.push_str(" point ");
+                            s.push_str(&digits_spoken(f));
+                        }
+                        s
+                    };
+                    if let Some((scale_word, scale_end)) = attached_scale.or(spaced_scale) {
+                        out.push_str(&currency_num(&num));
+                        out.push(' ');
+                        out.push_str(scale_word);
+                        out.push(' ');
+                        out.push_str(many);
+                        i = scale_end;
+                    } else {
+                        let cents = if !small_one.is_empty() && num.frac.len() == 1 && num.frac[0].len() == 2 {
+                            num.frac[0].parse::<u64>().ok()
+                        } else {
+                            None
+                        };
+                        match cents {
+                            Some(cv) if whole == 0 && cv > 0 => {
                                 out.push_str(&cardinal(cv));
                                 out.push_str(if cv == 1 { small_one } else { small_many });
                             }
+                            Some(cv) => {
+                                out.push_str(&integer_spoken(&num.int_digits, false));
+                                out.push(' ');
+                                out.push_str(if whole == 1 { one } else { many });
+                                if cv > 0 {
+                                    out.push_str(" and ");
+                                    out.push_str(&cardinal(cv));
+                                    out.push_str(if cv == 1 { small_one } else { small_many });
+                                }
+                            }
+                            None => {
+                                out.push_str(&currency_num(&num));
+                                out.push(' ');
+                                out.push_str(if whole == 1 && num.frac.is_empty() { one } else { many });
+                            }
                         }
-                        None => {
-                            out.push_str(&number_spoken(&num));
-                            out.push(' ');
-                            out.push_str(if whole == 1 && num.frac.is_empty() { one } else { many });
-                        }
+                        i = num.end;
                     }
-                    i = num.end;
+                    // Currency range: "$10-$20", "$1.5M–$2.3M"
+                    if i + 2 < n && matches!(chars[i], '-' | '\u{2013}') && chars[i + 1] == c && chars[i + 2].is_ascii_digit() {
+                        out.push_str(" to ");
+                        i += 1;
+                    }
                     continue;
                 }
                 out.push(' ');
             }
-            // A leading minus sign ("-5", "(-3)") — but not a hyphen between words or a range.
-            '-' if next_is_digit
+            // Approximate tilde before a number ("~50%", "~10")
+            '~' if next_is_digit
+                && out
+                    .chars()
+                    .last()
+                    .is_none_or(|p| p.is_whitespace() || p == '(') =>
+            {
+                out.push_str("about ");
+            }
+            // Query-string '?' inside a URL path ("example.com/demo?x=1") is not a question mark.
+            '?' if i > 0
+                && i + 1 < n
+                && !chars[i - 1].is_whitespace()
+                && chars[i + 1].is_ascii_alphanumeric()
+                && chars[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|ch| !ch.is_whitespace())
+                    .any(|&ch| ch == '/') =>
+            {
+                out.push(' ');
+            }
+            // A leading minus sign ("-5", "(-3)", "-$20") — but not a hyphen between words or a range.
+            '-' if (next_is_digit
+                || (i + 2 < n && matches!(chars[i + 1], '$' | '£' | '€' | '¥') && chars[i + 2].is_ascii_digit()))
                 && out
                     .chars()
                     .last()
@@ -1106,6 +1354,18 @@ mod tests {
         assert_eq!(say("It ended.Then it began."), "It ended.Then it began.");
         // full-width letters
         assert_eq!(say("ｈｅｌｌｏ　ｗｏｒｌｄ"), "hello world");
+        // currency scales, ranges, months, and CamelCase acronyms
+        assert_eq!(say("$1.5M to $2.3B"), "one point five million dollars to two point three billion dollars");
+        assert_eq!(say("$50M, £2.5K, €10 million"), "fifty million dollars, two point five thousand pounds, ten million euros");
+        assert_eq!(say("$10-$20 and $2025"), "ten dollars to twenty dollars and two thousand twenty five dollars");
+        assert_eq!(say("Mar. 3rd, Apr. 15, Sep. 1st"), "march third, april fifteen, september first");
+        assert_eq!(say("10-20 degrees, 2020-2025, 9-5, 10–20°C"), "ten to twenty degrees, twenty twenty to twenty twenty five, nine to five, ten to twenty degrees celsius");
+        assert_eq!(say("OpenAI, FastAPI, MySQL, WebGPU, SomeONE"), "Open ay eye, Fast API, My ess cue ell, Web GPU, SomeONE");
+        // decimal + attached units, compound slash units, negative/yen/sub-dollar currency, tilde, URLs, months
+        assert_eq!(say("2.4GHz, 1.5GB, 12in, 120km/h, 9.8 m/s"), "two point four gigahertz, one point five gigabytes, twelve inches, one hundred twenty kilometers per hour, nine point eight meters per second");
+        assert_eq!(say("-$20, $0.50, ¥500, ~50%"), "minus twenty dollars, fifty cents, five hundred yen, about fifty percent");
+        assert_eq!(say("in Jan., Feb., Mar., and Dec."), "in january, february, march, and december.");
+        assert_eq!(say("e.g., A vs B at https://tts.computer/demo?x=1."), "for example, A versus B at tts dot computer/demo x equals one.");
     }
 
     fn norm(s: &str) -> String {

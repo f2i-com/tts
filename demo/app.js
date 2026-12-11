@@ -2982,12 +2982,19 @@ function synthesizeCurrentText(labelPrefix = "") {
     clearStickySegment();
   }
 
-  const rtf = Math.round(speech.duration / (ms / 1000));
-  $("perfBadge").textContent = `24 kHz mono, ${rtf}× real time`;
+  const rtfRaw = speech.duration / (ms / 1000);
+  const rtfText = rtfRaw >= 10 ? `${Math.round(rtfRaw)}×` : `${rtfRaw.toFixed(1)}×`;
+  $("perfBadge").textContent = `24 kHz mono, ${rtfText} real time`;
+  const overlayMode = $("overlaySelect")?.value || "none";
   const modeDesc = studioMode === "sing"
     ? (singSubView === "chorus" ? `${chorusPartsState.filter((p) => p.active).length}-part chorus` : "sung melody")
-    : (speech.segments && speech.segments.length > 1 ? `${speech.segments.length} script cues` : (voice.settings.folds ? "simulated folds" : "equation pulse"));
-  $("status").textContent = `${labelPrefix}${speech.duration.toFixed(2)} s rendered in ${ms.toFixed(1)} ms, ${rtf}× real time (${modeDesc})`;
+    : (speech.segments && speech.segments.length > 1
+        ? `${speech.segments.length} script cues`
+        : (overlayMode === "neural" && voice.hasOverlay()
+            ? "neural CPU voice"
+            : (voice.settings.folds ? "simulated folds" : "equation pulse")));
+  const overlaySuffix = overlayMode === "bark" && voice.hasOverlay() ? " + Bark overlay" : "";
+  $("status").textContent = `${labelPrefix}${speech.duration.toFixed(2)} s rendered in ${ms.toFixed(1)} ms, ${rtfText} real time (${modeDesc}${overlaySuffix})`;
   const showIpa = phoneticMode === "ipa" || studioMode !== "speech";
   $("ipa").classList.toggle("arpa", !showIpa);
   $("ipa").textContent = showIpa ? speech.ipa : voice.arpabet($("text").value);
@@ -3272,6 +3279,49 @@ async function main() {
   // Transport controls
   $("speak").onclick = () => speak(0);
   $("stop").onclick = () => stopPlayback(true);
+  const overlayCache = {};
+  $("overlaySelect").onchange = async (e) => {
+    const mode = e.target.value;
+    voice.clearOverlay();
+    if (mode === "none") {
+      $("status").textContent = "Overlay disabled (100% pure vocal-tract DSP).";
+      if (lastSpeech) scheduleAutoSpeak();
+      return;
+    }
+    $("overlaySelect").disabled = true;
+    try {
+      if (mode === "bark") {
+        $("status").textContent = "Loading Bark spectral polish overlay (185 KB per voice)…";
+        for (const gender of ["male", "female"]) {
+          if (!overlayCache[gender]) {
+            const res = await fetch(`../overlays/${gender}.ttso`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            overlayCache[gender] = new Uint8Array(await res.arrayBuffer());
+          }
+          voice.loadOverlay(overlayCache[gender]);
+        }
+        $("status").textContent = "Bark polish overlay ready (185 KB INT8 spectral polish).";
+      } else if (mode === "neural") {
+        $("status").textContent = "Loading client-CPU neural voice + SFX model (13.0 MB)…";
+        if (!overlayCache.neural) {
+          const res = await fetch("../overlays/neural.ttsn");
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          overlayCache.neural = new Uint8Array(await res.arrayBuffer());
+        }
+        const tLoad = performance.now();
+        voice.loadOverlay(overlayCache.neural);
+        const loadMs = (performance.now() - tLoad).toFixed(0);
+        $("status").textContent = `Neural voice + 47 vocal SFX ready in ${loadMs} ms (13.0 MB pure-Rust CPU WASM — male & female).`;
+      }
+      if (lastSpeech || $("autoSpeakCheck").checked) speak(0);
+    } catch (err) {
+      e.target.value = "none";
+      voice.clearOverlay();
+      $("status").textContent = `Could not load voice overlay: ${err.message}`;
+    } finally {
+      $("overlaySelect").disabled = false;
+    }
+  };
   $("retake").onclick = () => {
     const nextSeed = Math.floor(Math.random() * 1e9);
     voice.configure({ seed: nextSeed });

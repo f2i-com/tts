@@ -20,6 +20,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub mod config;
 mod durations;
@@ -27,8 +28,10 @@ pub mod folds;
 pub mod frames;
 mod g2p;
 pub mod lexicon;
+pub mod neural;
 pub mod phone;
 pub mod plan;
+pub mod polish;
 pub mod render;
 pub mod script;
 pub mod sing;
@@ -42,7 +45,9 @@ pub mod wav;
 pub use config::{Gender, Preset, VoiceConfig, PRESETS};
 pub use frames::Frame;
 pub use lexicon::Lexicon;
+pub use neural::NeuralVoice;
 pub use plan::Plan;
+pub use polish::{OverlayGender, VoiceOverlay};
 pub use render::{SAMPLES_PER_FRAME, SAMPLE_RATE};
 pub use script::{ScriptCue, ScriptedSpeech, SegmentSpan};
 pub use sing::{ChorusPart, ChorusScore, SingNote, SingScore};
@@ -209,6 +214,10 @@ pub struct TTS {
     pub config: VoiceConfig,
     pub lexicon: Lexicon,
     pub voices: HashMap<String, VoiceConfig>,
+    overlay_male: Option<Arc<VoiceOverlay>>,
+    overlay_female: Option<Arc<VoiceOverlay>>,
+    overlay_strength: Option<f32>,
+    neural_voice: Option<Arc<NeuralVoice>>,
 }
 
 /// Alias kept for convenience in Rust callers.
@@ -231,7 +240,82 @@ impl TTS {
             config,
             lexicon,
             voices: HashMap::new(),
+            overlay_male: None,
+            overlay_female: None,
+            overlay_strength: None,
+            neural_voice: None,
         }
+    }
+
+    /// Loads an optional client-CPU voice overlay (either a lightweight `.ttso` Bark polish
+    /// overlay or a full `.ttsn` neural voice overlay).
+    pub fn load_overlay(&mut self, bytes: &[u8]) -> Result<OverlayGender, String> {
+        if NeuralVoice::is_neural_magic(bytes) {
+            let nv = Arc::new(NeuralVoice::from_bytes(bytes)?);
+            self.neural_voice = Some(nv);
+            return Ok(OverlayGender::Any);
+        }
+        let ov = Arc::new(VoiceOverlay::from_bytes(bytes)?);
+        let g = ov.gender;
+        match g {
+            OverlayGender::Male => self.overlay_male = Some(ov),
+            OverlayGender::Female => self.overlay_female = Some(ov),
+            OverlayGender::Any => {
+                self.overlay_male = Some(ov.clone());
+                self.overlay_female = Some(ov);
+            }
+        }
+        Ok(g)
+    }
+
+    /// Removes any loaded voice overlays, returning to 100% pure vocal-tract synthesis.
+    pub fn clear_overlay(&mut self) {
+        self.overlay_male = None;
+        self.overlay_female = None;
+        self.overlay_strength = None;
+        self.neural_voice = None;
+    }
+
+    /// Overrides overlay blend strength (`0.0..=1.0`, or `None` to use the model default).
+    pub fn set_overlay_strength(&mut self, strength: Option<f32>) {
+        self.overlay_strength = strength.map(|s| s.clamp(0.0, 1.0));
+    }
+
+    pub fn has_overlay(&self) -> bool {
+        self.neural_voice.is_some() || self.overlay_male.is_some() || self.overlay_female.is_some()
+    }
+
+    fn overlay_for(&self, gender: Gender) -> Option<&VoiceOverlay> {
+        match gender {
+            Gender::Male => self.overlay_male.as_deref(),
+            Gender::Female => self.overlay_female.as_deref(),
+        }
+    }
+
+    fn apply_overlay_speech(&self, speech: &mut Speech, gender: Gender) {
+        if let Some(ov) = self.overlay_for(gender) {
+            polish::apply(ov, &mut speech.samples, &speech.frames, self.overlay_strength);
+        }
+    }
+
+    fn apply_overlay_script(&self, scripted: &mut ScriptedSpeech) {
+        if !self.has_overlay() {
+            return;
+        }
+        let spans: Vec<(f64, f64, Gender)> = scripted
+            .segments
+            .iter()
+            .filter(|s| s.sound.is_none())
+            .map(|s| (s.start, s.end, s.gender))
+            .collect();
+        polish::apply_segments(
+            self.overlay_male.as_deref(),
+            self.overlay_female.as_deref(),
+            self.overlay_strength,
+            &mut scripted.speech.samples,
+            &scripted.speech.frames,
+            &spans,
+        );
     }
 
     /// Registers a named [`VoiceConfig`] (e.g. a dynamically randomized voice) so it can be
@@ -273,19 +357,35 @@ impl TTS {
 
     /// Renders the whole utterance at once (peak-normalized).
     pub fn speak(&self, text: &str) -> Speech {
-        let (plan, frames, cfg) = self.prepare(text);
+        let mut cfg = self.config.clone();
+        cfg.sanitize();
+        let plan = self.plan(text);
+        if let Some(nv) = &self.neural_voice {
+            if !cfg.whisper {
+                let mut speech = nv.synthesize(&plan, &cfg);
+                apply_volume(&mut speech.samples, cfg.volume);
+                return speech;
+            }
+        }
+        let frames = if plan.is_empty() {
+            Vec::new()
+        } else {
+            frames::rasterize(&timeline::build_timeline(&plan, &cfg), &cfg)
+        };
         let words = word_timings(&plan, &frames);
         let mut renderer = Renderer::new(frames, &cfg);
         let mut samples = renderer.render_all();
         apply_volume(&mut samples, cfg.volume);
-        Speech {
+        let mut speech = Speech {
             samples,
             sample_rate: SAMPLE_RATE,
             text: plan.normalized,
             ipa: plan.ipa,
             words,
             frames: renderer.into_frames(),
-        }
+        };
+        self.apply_overlay_speech(&mut speech, cfg.gender);
+        speech
     }
 
     /// Renders a multi-voice / inline-controlled script (`[female, excited, speed=1.15] ...
@@ -293,7 +393,11 @@ impl TTS {
     /// plus per-segment speaker metadata.
     pub fn speak_script(&self, script_text: &str) -> ScriptedSpeech {
         let cues = script::parse_script_with_voices(script_text, &self.config, Some(&self.voices));
-        script::synthesize_cues(&cues, &self.config, &self.lexicon)
+        let mut out = script::synthesize_cues_with_neural(&cues, &self.config, &self.lexicon, self.neural_voice.as_deref());
+        if self.neural_voice.is_none() {
+            self.apply_overlay_script(&mut out);
+        }
+        out
     }
 
     /// A sound that is not a word, in this voice: `"laugh"`, `"giggle"`, `"sigh"`, `"cough"`,
@@ -322,12 +426,16 @@ impl TTS {
             config: Box::new(self.config.clone()),
             voice_label: self.config.gender.as_str().to_string(),
         };
-        Some(script::synthesize_cues(&[cue], &self.config, &self.lexicon).speech)
+        Some(script::synthesize_cues_with_neural(&[cue], &self.config, &self.lexicon, self.neural_voice.as_deref()).speech)
     }
 
     /// Renders a structured slice of [`ScriptCue`]s.
     pub fn speak_cues(&self, cues: &[ScriptCue]) -> ScriptedSpeech {
-        script::synthesize_cues(cues, &self.config, &self.lexicon)
+        let mut out = script::synthesize_cues_with_neural(cues, &self.config, &self.lexicon, self.neural_voice.as_deref());
+        if self.neural_voice.is_none() {
+            self.apply_overlay_script(&mut out);
+        }
+        out
     }
 
     /// Sings a musical score string (e.g. `"[bpm=108] C4:1=Twin- C4:1=kle G4:1=twin- G4:1=kle"`).
@@ -339,19 +447,25 @@ impl TTS {
             Some(&self.voices),
         )?;
         let cfg = score.voice.take().unwrap_or_else(|| self.config.clone());
-        Ok(sing::synthesize_singing(&score, &cfg, &self.lexicon))
+        let mut speech = sing::synthesize_singing(&score, &cfg, &self.lexicon);
+        self.apply_overlay_speech(&mut speech, cfg.gender);
+        Ok(speech)
     }
 
     /// Sings a parsed [`SingScore`].
     pub fn sing_score(&self, score: &SingScore) -> Speech {
-        sing::synthesize_singing(score, &self.config, &self.lexicon)
+        let mut speech = sing::synthesize_singing(score, &self.config, &self.lexicon);
+        self.apply_overlay_speech(&mut speech, self.config.gender);
+        speech
     }
 
     /// Pairs a note sequence (`"C4:1 C4:1 G4:1 G4:1"`) with plain or hyphenated lyrics
     /// (`"Twinkle twinkle"`) at `bpm`, auto-syllabifying multi-syllable words across notes.
     pub fn sing_lyrics(&self, notes: &str, lyrics: &str, bpm: f64) -> Result<Speech, String> {
         let score = sing::pair_notes_and_lyrics(notes, lyrics, bpm, &self.lexicon)?;
-        Ok(sing::synthesize_singing(&score, &self.config, &self.lexicon))
+        let mut speech = sing::synthesize_singing(&score, &self.config, &self.lexicon);
+        self.apply_overlay_speech(&mut speech, self.config.gender);
+        Ok(speech)
     }
 
     /// Renders a multi-voice chorus string (`[part name="Soprano" voice=bright] ...`) in sync.
@@ -363,25 +477,56 @@ impl TTS {
             Some(&self.voices),
         )?;
         let (speech, segments) = sing::synthesize_chorus(&chorus, &self.config, &self.lexicon);
-        Ok(ScriptedSpeech { speech, segments })
+        let mut out = ScriptedSpeech { speech, segments };
+        self.apply_overlay_script(&mut out);
+        Ok(out)
     }
 
     /// Renders a structured [`ChorusScore`] in sync.
     pub fn sing_chorus_score(&self, chorus: &ChorusScore) -> ScriptedSpeech {
         let (speech, segments) = sing::synthesize_chorus(chorus, &self.config, &self.lexicon);
-        ScriptedSpeech { speech, segments }
+        let mut out = ScriptedSpeech { speech, segments };
+        self.apply_overlay_script(&mut out);
+        out
     }
 
     /// Prepares an utterance for incremental rendering (low latency, any length).
     pub fn stream(&self, text: &str) -> SpeechStream {
         let (plan, frames, cfg) = self.prepare(text);
         let words = word_timings(&plan, &frames);
-        let (peak, energy_scale) = stream_level(&frames, &cfg);
+        let cal_frames = frames.len().min(STREAM_CALIBRATION_FRAMES);
         let mut renderer = Renderer::new(frames, &cfg);
-        renderer.set_energy_scale(energy_scale);
-        SpeechStream {
+        let mut pending = Vec::new();
+        let mut peak = 0.001f64;
+        if cal_frames > 0 {
+            // Render the opening once to calibrate loudness and frame energy, then serve
+            // those already-rendered samples directly rather than rendering them a second time.
+            pending.resize(cal_frames * SAMPLES_PER_FRAME, 0.0);
+            let mut pos = 0usize;
+            let mut left = cal_frames;
+            while left > 0 {
+                let chunk = left.min(64);
+                let got = renderer.render(chunk, &mut pending[pos..pos + chunk * SAMPLES_PER_FRAME]);
+                for &v in &pending[pos..pos + got] {
+                    peak = peak.max((v as f64).abs());
+                }
+                pos += got;
+                left -= chunk;
+            }
+            pending.truncate(pos);
+            let loudest = renderer.frames()[..cal_frames]
+                .iter()
+                .map(|f| f.rms)
+                .fold(0.001f64, f64::max);
+            let energy_scale = 1.0 / loudest;
+            for f in &mut renderer.frames_mut()[..cal_frames] {
+                f.rms = (f.rms * energy_scale).clamp(0.0, 1.0);
+            }
+            renderer.set_energy_scale(energy_scale);
+        }
+        let mut stream = SpeechStream {
             renderer,
-            pending: Vec::new(),
+            pending,
             pending_pos: 0,
             delivered: 0,
             volume: cfg.volume,
@@ -390,40 +535,16 @@ impl TTS {
             text: plan.normalized,
             ipa: plan.ipa,
             words,
+        };
+        if !stream.pending.is_empty() {
+            stream.level_pending();
         }
+        stream
     }
 }
 
-/// How much of a stream is test-rendered up front to calibrate its loudness (30 s).
+/// How much of a stream is calibrated up front for loudness (30 s).
 const STREAM_CALIBRATION_FRAMES: usize = 6000;
-
-/// Streams cannot be peak-normalized after the fact, so the opening of the utterance (all of
-/// it, for anything up to 30 s) is test-rendered once - about 2 ms per second of speech,
-/// before the first sample is handed out - and the same gain rule as [`Synth::speak`] is
-/// applied. Streamed and one-shot audio therefore come out at the same loudness, and so do
-/// the loudness values of their frames. Returns the peak found and the scale for those
-/// values. (A later passage that is louder still takes the gain down as it arrives: see
-/// [`SpeechStream::read`].)
-fn stream_level(frames: &[Frame], cfg: &VoiceConfig) -> (f64, f64) {
-    let n = frames.len().min(STREAM_CALIBRATION_FRAMES);
-    if n == 0 {
-        return (0.001, 1.0);
-    }
-    let mut renderer = Renderer::new(frames[..n].to_vec(), cfg);
-    let mut buf = vec![0.0f32; 64 * SAMPLES_PER_FRAME];
-    let mut peak = 0.001f64;
-    let mut left = n;
-    while left > 0 {
-        let chunk = left.min(64);
-        let got = renderer.render(chunk, &mut buf);
-        for &v in &buf[..got] {
-            peak = peak.max((v as f64).abs());
-        }
-        left -= chunk;
-    }
-    let loudest = renderer.frames().iter().map(|f| f.rms).fold(0.001f64, f64::max);
-    (peak, 1.0 / loudest)
-}
 
 /// Incremental renderer for one utterance. Pull audio with [`SpeechStream::read`].
 pub struct SpeechStream {
@@ -456,10 +577,18 @@ impl SpeechStream {
                 continue;
             }
             if self.renderer.is_done() {
+                if self.pending.capacity() > 64 * SAMPLES_PER_FRAME {
+                    self.pending = Vec::new();
+                    self.pending_pos = 0;
+                }
                 break;
             }
             let want_frames = (out.len() - written).div_ceil(SAMPLES_PER_FRAME).clamp(1, 64);
-            self.pending.clear();
+            if self.pending.capacity() > 64 * SAMPLES_PER_FRAME {
+                self.pending = Vec::with_capacity(want_frames * SAMPLES_PER_FRAME);
+            } else {
+                self.pending.clear();
+            }
             self.pending.resize(want_frames * SAMPLES_PER_FRAME, 0.0);
             let got = self.renderer.render(want_frames, &mut self.pending);
             self.pending.truncate(got);

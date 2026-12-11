@@ -327,9 +327,15 @@ fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) 
     let noun_cue = NOUN_CUES.contains(&prev);
     let say = |text: &str| crate::phone::parse_phones(text);
     if let Some(&(_, verb, noun)) = STRESS_PAIRS.iter().find(|p| p.0 == word) {
-        return if verb_cue {
+        let extra_verb = (word == "object" && next == "to")
+            || (word == "present"
+                && !noun_cue
+                && matches!(next, "a" | "an" | "the" | "my" | "our" | "your" | "his" | "her" | "their" | "this" | "these"));
+        let extra_noun = word == "produce"
+            && matches!(prev, "fresh" | "local" | "organic" | "farm" | "seasonal" | "raw");
+        return if verb_cue || extra_verb {
             say(verb)
-        } else if noun_cue {
+        } else if noun_cue || extra_noun {
             say(noun)
         } else {
             None
@@ -346,7 +352,7 @@ fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) 
         "read" => matches!(
             prev,
             "have" | "has" | "had" | "having" | "haven't" | "hasn't" | "hadn't" | "i've" | "you've" | "we've" | "they've"
-                | "was" | "were" | "been" | "being" | "is" | "are" | "be" | "already" | "he" | "she" | "it" | "widely" | "well"
+                | "was" | "were" | "been" | "being" | "is" | "are" | "be" | "already" | "just" | "he" | "she" | "it" | "widely" | "well"
         )
         .then(|| say("R EH1 D"))
         .flatten(),
@@ -355,7 +361,28 @@ fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) 
         "use" if noun_cue || matches!(prev, "make" | "makes" | "made" | "making") => say("Y UW1 S"),
         "use" if verb_cue => say("Y UW1 Z"),
         "close" if next == "to" || matches!(prev, "very" | "so" | "too" | "as" | "quite" | "a" | "how" | "that's") => say("K L OW1 S"),
-        "close" if verb_cue => say("K L OW1 Z"),
+        "close" if verb_cue || (!noun_cue && matches!(next, "the" | "your" | "my" | "his" | "her" | "their" | "our" | "this" | "that" | "these" | "those" | "it" | "them" | "up" | "down" | "out")) => say("K L OW1 Z"),
+        "excuse" if (verb_cue && !noun_cue) || matches!(next, "me" | "us" | "him" | "her" | "them" | "yourself" | "myself") => say("IH0 K S K Y UW1 Z"),
+        "tear" if matches!(prev, "a" | "one" | "single" | "shed" | "sheds" | "shedding" | "every" | "tiny" | "lone" | "first" | "last")
+            && !matches!(next, "in" | "across" | "along" | "down" | "up" | "out" | "off" | "away" | "through" | "into") =>
+        {
+            say("T IH1 R")
+        }
+        "bow" if matches!(next, "and" | "tie" | "ties" | "string" | "strings" | "legged")
+            || matches!(prev, "violin" | "cello" | "fiddle" | "hair" | "ribbon" | "silk" | "satin" | "red" | "pink" | "blue" | "pretty" | "long" | "cross" | "rain") =>
+        {
+            say("B OW1")
+        }
+        "minute" if matches!(prev, "very" | "so" | "extremely" | "incredibly" | "most")
+            || matches!(next, "detail" | "details" | "amount" | "amounts" | "particle" | "particles" | "trace" | "traces" | "difference" | "differences" | "change" | "changes" | "quantity" | "quantities" | "fraction" | "fractions" | "scale" | "organism" | "organisms" | "crack" | "cracks" | "error" | "errors") =>
+        {
+            say("M AY0 N Y UW1 T")
+        }
+        "resume" if !verb_cue
+            && matches!(prev, "my" | "your" | "his" | "her" | "their" | "our" | "a" | "the" | "this" | "that" | "updated" | "new" | "good" | "strong" | "submit" | "send" | "upload" | "attach" | "attached") =>
+        {
+            say("R EH1 Z AX M EY2")
+        }
         "live" if noun_cue
             || matches!(next, "music" | "show" | "shows" | "performance" | "broadcast" | "stream" | "audience" | "coverage" | "event" | "events" | "concert" | "television" | "wire" | "demo" | "band" | "feed" | "video" | "album") =>
         {
@@ -364,7 +391,11 @@ fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) 
         "live" if verb_cue => say("L IH1 V"),
         "lives" if matches!(prev, "their" | "our" | "your" | "my" | "many" | "of" | "two" | "save" | "saved" | "saving" | "the" | "these" | "those" | "whose" | "both" | "all" | "own" | "lost" | "new" | "people's") => say("L AY1 V Z"),
         "wind" if verb_cue || (matches!(next, "up" | "down") && !noun_cue) => say("W AY1 N D"),
-        "lead" if matches!(next, "pipe" | "pipes" | "paint" | "poisoning" | "bullet" | "bullets" | "pencil" | "pencils") => say("L EH1 D"),
+        "lead" if matches!(next, "pipe" | "pipes" | "paint" | "poisoning" | "bullet" | "bullets" | "pencil" | "pencils")
+            || matches!(prev, "heavy" | "molten" | "toxic" | "solid" | "pure" | "melted" | "pencil") =>
+        {
+            say("L EH1 D")
+        }
         _ => None,
     }
 }
@@ -399,6 +430,67 @@ fn expand_token(tok: &str, lex: &Lexicon, out: &mut Vec<(String, Vec<Phone>)>) {
             }
         }
     }
+}
+
+/// Minor prosodic phrase break inserted inside long comma-less clauses (>= 13 words).
+pub(crate) const MINOR_BREAK: char = '·';
+
+/// Syntactic boundary words where a speaker naturally takes a subtle phrase break inside
+/// a long comma-less clause.
+const MINOR_BREAK_TIER1: [&str; 25] = [
+    "that", "which", "who", "where", "when", "while", "because", "although", "though",
+    "unless", "until", "before", "after", "since", "than", "whether", "with", "without",
+    "between", "behind", "beside", "through", "across", "toward", "towards",
+];
+const MINOR_BREAK_TIER2: [&str; 3] = ["and", "but", "or"];
+
+/// Splits an overly long comma-less clause (>= 13 words) at the cleanest syntactic boundary
+/// near its middle so declination resets naturally instead of running out of pitch range.
+fn split_long_clause(
+    mut words: Vec<PlanWord>,
+    punc: char,
+    is_question: bool,
+    is_yes_no_question: bool,
+    is_exclaim: bool,
+    out: &mut Vec<Clause>,
+) {
+    let min_words = crate::tune("long_phrase_min", 13.0).round() as usize;
+    if min_words > 0 && words.len() >= min_words {
+        let n = words.len();
+        let mid = n as f64 * 0.5;
+        let pick = |candidates: &[&str], min_left: usize, min_right: usize| -> Option<usize> {
+            (min_left..=n.saturating_sub(min_right))
+                .filter(|&i| candidates.contains(&words[i].text.as_str()))
+                .min_by(|&a, &b| {
+                    (a as f64 - mid)
+                        .abs()
+                        .partial_cmp(&(b as f64 - mid).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        };
+        if let Some(split_at) = pick(&MINOR_BREAK_TIER1, 4, 4).or_else(|| pick(&MINOR_BREAK_TIER2, 5, 4)) {
+            let right = words.split_off(split_at);
+            if let Some(last) = words.last_mut() {
+                last.is_clause_final = true;
+            }
+            out.push(Clause {
+                words,
+                punc: MINOR_BREAK,
+                is_question: false,
+                is_yes_no_question: false,
+                is_exclaim: false,
+            });
+            split_long_clause(right, punc, is_question, is_yes_no_question, is_exclaim, out);
+            return;
+        }
+    }
+    out.push(Clause {
+        words,
+        punc,
+        is_question,
+        is_yes_no_question,
+        is_exclaim,
+    });
 }
 
 /// Tokenizes text into a clause-aware word & phoneme plan.
@@ -478,8 +570,16 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
             }
 
             // Connected-speech weak forms for function words that are not clause-final.
-            let is_non_final = wi + 1 < count;
-            if is_non_final {
+            let next_word = (wi + 1 < count).then(|| expanded[wi + 1].0.as_str());
+            let is_non_final = next_word.is_some();
+            // Clause-final or coordinated "a" ("Plan A.", "Option A, B, or C.", "Plan A or Plan B")
+            // is the letter A (/eɪ/), not the weak indefinite article /ə/.
+            let is_letter_a = w == "a"
+                && !lex.is_user_word(w)
+                && (next_word.is_none() || matches!(next_word, Some("and" | "or")));
+            if is_letter_a {
+                phones = vec![Phone::new(Ph::EY, 1)];
+            } else if is_non_final {
                 let next_starts_vowel = expanded[wi + 1].1.first().is_some_and(|p| p.ph.is_vowel());
                 if !lex.is_user_word(w) {
                     if let Some(weak) = weak_form(w, next_starts_vowel, wi == 0) {
@@ -488,9 +588,12 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
                 }
             }
 
-            let next_word = (wi + 1 < count).then(|| expanded[wi + 1].0.as_str());
             let has_earlier_content = words.iter().any(|x: &PlanWord| x.weight == Weight::Content);
-            let weight = word_weight(w, wi, count, next_word, punc == '?', has_earlier_content);
+            let weight = if is_letter_a {
+                Weight::Content
+            } else {
+                word_weight(w, wi, count, next_word, punc == '?', has_earlier_content)
+            };
             let is_func = weight == Weight::Weak;
             if is_func {
                 for p in phones.iter_mut() {
@@ -513,13 +616,14 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
         }
 
         if !words.is_empty() {
-            clauses.push(Clause {
+            split_long_clause(
                 words,
                 punc,
-                is_question: punc == '?',
-                is_yes_no_question: is_yes_no,
-                is_exclaim: punc == '!',
-            });
+                punc == '?',
+                is_yes_no,
+                punc == '!',
+                &mut clauses,
+            );
         }
     }
 
@@ -550,10 +654,30 @@ mod tests {
         assert!(arpabet("to use it").contains("Y UW1 Z"));
         assert!(arpabet("close to home").contains("K L OW1 S"));
         assert!(arpabet("please close it").contains("K L OW1 Z"));
+        assert!(arpabet("Close the door, it is very close.").starts_with("K L OW1 Z | DH AX0 | D AO1 R"));
+        assert!(arpabet("Close the door, it is very close.").ends_with("V EH1 R IY0 | K L OW1 S"));
+        assert!(arpabet("Excuse me").starts_with("IH0 K S K Y UW1 Z"));
+        assert!(arpabet("an excuse").ends_with("IH0 K S K Y UW1 S"));
+        assert!(arpabet("A tear rolled down as she began to tear the paper.").starts_with("AX0 | T IH1 R"));
+        assert!(arpabet("A tear rolled down as she began to tear the paper.").contains("T AX0 | T EH1 R"));
+        assert!(arpabet("He took a bow with a bow and arrow.").contains("T UH1 K | AX0 | B AW1"));
+        assert!(arpabet("He took a bow with a bow and arrow.").contains("B OW1 | AX0 N D"));
+        assert!(arpabet("Wait a minute for the minute details.").contains("AX0 | M IH1 N AX0 T"));
+        assert!(arpabet("Wait a minute for the minute details.").contains("M AY0 N Y UW1 T | D IH0 T EY1 L Z"));
+        assert!(arpabet("Please resume reading my resume.").contains("P L IY1 Z | R IH0 Z UW1 M"));
+        assert!(arpabet("Please resume reading my resume.").ends_with("M AY0 | R EH1 Z AX0 M EY2"));
+        assert!(arpabet("OpenAI and PostgreSQL").contains("OW1 P AX0 N | EY1 | AY1"));
+        assert!(arpabet("OpenAI and PostgreSQL").contains("P OW1 S T G R EH2 S K Y UW2 EH1 L"));
         assert!(arpabet("a live show").contains("L AY1 V"));
         assert!(arpabet("we live here").contains("L IH1 V"));
         assert!(arpabet("to separate them").ends_with("EY2 T | DH EH1 M"), "{}", arpabet("to separate them"));
         assert!(arpabet("a separate room").contains("AX0 T | R UW1 M"), "{}", arpabet("a separate room"));
+        assert!(arpabet("heavy lead").ends_with("L EH1 D"), "{}", arpabet("heavy lead"));
+        assert!(arpabet("fresh produce").ends_with("P R OW1 D UW0 S"), "{}", arpabet("fresh produce"));
+        assert!(arpabet("object to it").starts_with("AX0 B JH EH1 K T"), "{}", arpabet("object to it"));
+        assert!(arpabet("present a gift").starts_with("P R IY0 Z EH1 N T"), "{}", arpabet("present a gift"));
+        assert!(arpabet("I just read it").contains("R EH1 D"), "{}", arpabet("I just read it"));
+        assert!(arpabet("PyTorch Kubernetes SQLite").contains("P AY1 T AO2 R CH"));
     }
 
     #[test]
@@ -591,6 +715,17 @@ mod tests {
         assert!(!build_plan("At what time does it start?", &lex).clauses[0].is_yes_no_question);
         assert!(!build_plan("Do you want tea or coffee?", &lex).clauses[0].is_yes_no_question);
         assert!(build_plan("...", &lex).is_empty());
+
+        // Long comma-less clauses split at a natural syntactic boundary; shorter ones stay whole.
+        let short = build_plan("The two men shook hands before walking out the door.", &lex);
+        assert_eq!(short.clauses.len(), 1);
+        let long = build_plan(
+            "The woman who lives next door told me that her garden has never looked better than it does this spring.",
+            &lex,
+        );
+        assert!(long.clauses.len() >= 2);
+        assert_eq!(long.clauses[0].punc, MINOR_BREAK);
+        assert_eq!(long.clauses.last().unwrap().punc, '.');
     }
 
     #[test]
@@ -651,6 +786,8 @@ mod tests {
     fn spelling_and_morphology() {
         // vowel-less tokens no dictionary knows are read letter by letter
         assert_eq!(arpabet("zq"), "Z IY2 K Y UW1");
+        assert_eq!(arpabet("plan a"), "P L AE1 N | EY1");
+        assert_eq!(arpabet("option a or b"), "AA1 P SH AX0 N | EY1 | ER0 | B IY1");
         assert_eq!(arpabet("plan b"), "P L AE1 N | B IY1");
         assert_eq!(arpabet("voices"), "V OY1 S IH0 Z");
         assert_eq!(arpabet("jumped"), "JH AH1 M P T");

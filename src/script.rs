@@ -1089,6 +1089,16 @@ pub fn synthesize_cues(
     base_cfg: &VoiceConfig,
     lex: &Lexicon,
 ) -> ScriptedSpeech {
+    synthesize_cues_with_neural(cues, base_cfg, lex, None)
+}
+
+/// Like [`synthesize_cues`], optionally rendering spoken cues through a loaded [`crate::neural::NeuralVoice`].
+pub fn synthesize_cues_with_neural(
+    cues: &[ScriptCue],
+    base_cfg: &VoiceConfig,
+    lex: &Lexicon,
+    neural: Option<&crate::neural::NeuralVoice>,
+) -> ScriptedSpeech {
     let mut all_samples: Vec<f32> = Vec::new();
     let mut all_frames: Vec<Frame> = Vec::new();
     let mut all_words: Vec<WordTiming> = Vec::new();
@@ -1120,7 +1130,15 @@ pub fn synthesize_cues(
                 intensity,
                 config,
             } => {
-                let (mut pcm, mut frs) = render_inhale_cue(*duration_ms, *intensity, config);
+                let (mut pcm, mut frs) = if let Some((npcm, nfrs)) = neural
+                    .filter(|_| !config.whisper)
+                    .and_then(|nv| vocal::find("inhale").and_then(|s| nv.synthesize_sound(s, config, *intensity, 1.0, Some(*duration_ms), vocal_takes)))
+                {
+                    vocal_takes += 1;
+                    (npcm, nfrs)
+                } else {
+                    render_inhale_cue(*duration_ms, *intensity, config)
+                };
                 smooth_edges(&mut pcm);
                 for f in &mut frs {
                     f.t_sec += start_sec;
@@ -1162,16 +1180,22 @@ pub fn synthesize_cues(
                     continue;
                 }
                 let seg_start = all_samples.len() as f64 / SAMPLE_RATE as f64;
-                let tl = timeline::build_timeline(&plan, &cfg);
-                let frs_in = frames::rasterize(&tl, &cfg);
-                let cue_words = crate::word_timings(&plan, &frs_in);
+                let (mut pcm, mut frs, cue_words) = if let Some(nv) = neural.filter(|_| !cfg.whisper) {
+                    let sp = nv.synthesize(&plan, &cfg);
+                    (sp.samples, sp.frames, sp.words)
+                } else {
+                    let tl = timeline::build_timeline(&plan, &cfg);
+                    let frs_in = frames::rasterize(&tl, &cfg);
+                    let cue_words = crate::word_timings(&plan, &frs_in);
 
-                let mut renderer = Renderer::new(frs_in, &cfg);
-                let n_f = renderer.frames().len();
-                let mut pcm = vec![0.0f32; n_f * SAMPLES_PER_FRAME];
-                if !pcm.is_empty() {
-                    renderer.render(n_f, &mut pcm);
-                }
+                    let mut renderer = Renderer::new(frs_in, &cfg);
+                    let n_f = renderer.frames().len();
+                    let mut pcm = vec![0.0f32; n_f * SAMPLES_PER_FRAME];
+                    if !pcm.is_empty() {
+                        renderer.render(n_f, &mut pcm);
+                    }
+                    (pcm, renderer.into_frames(), cue_words)
+                };
                 // Apply per-cue relative volume (e.g. softer whisper vs louder exclamation)
                 if (cfg.volume - 1.0).abs() > 1e-6 {
                     let v = cfg.volume as f32;
@@ -1180,7 +1204,6 @@ pub fn synthesize_cues(
                     }
                 }
                 smooth_edges(&mut pcm);
-                let mut frs = renderer.into_frames();
                 for f in &mut frs {
                     f.t_sec += seg_start;
                     if f.word >= 0 {
@@ -1240,19 +1263,28 @@ pub fn synthesize_cues(
                 prev_was_pause = false;
 
                 let seg_start = all_samples.len() as f64 / SAMPLE_RATE as f64;
-                let (frs_in, voice) = match duration_ms {
-                    Some(ms) => vocal::perform_for(sound, &cfg, *intensity, *ms / 1000.0, vocal_takes),
-                    None => vocal::perform(sound, &cfg, *intensity, *length, vocal_takes),
-                };
+                let take_idx = vocal_takes;
                 vocal_takes += 1;
-                if frs_in.is_empty() {
-                    continue;
-                }
-                let mut renderer = Renderer::new(frs_in, &voice);
-                renderer.set_bright_source();
-                let n_f = renderer.frames().len();
-                let mut pcm = vec![0.0f32; n_f * SAMPLES_PER_FRAME];
-                renderer.render(n_f, &mut pcm);
+                let (mut pcm, mut frs) = if let Some((npcm, nfrs)) = neural
+                    .filter(|_| !cfg.whisper)
+                    .and_then(|nv| nv.synthesize_sound(sound, &cfg, *intensity, *length, *duration_ms, take_idx))
+                {
+                    (npcm, nfrs)
+                } else {
+                    let (frs_in, voice) = match duration_ms {
+                        Some(ms) => vocal::perform_for(sound, &cfg, *intensity, *ms / 1000.0, take_idx),
+                        None => vocal::perform(sound, &cfg, *intensity, *length, take_idx),
+                    };
+                    if frs_in.is_empty() {
+                        continue;
+                    }
+                    let mut renderer = Renderer::new(frs_in, &voice);
+                    renderer.set_bright_source();
+                    let n_f = renderer.frames().len();
+                    let mut pcm = vec![0.0f32; n_f * SAMPLES_PER_FRAME];
+                    renderer.render(n_f, &mut pcm);
+                    (pcm, renderer.into_frames())
+                };
                 if (cfg.volume - 1.0).abs() > 1e-6 {
                     let v = cfg.volume as f32;
                     for s in &mut pcm {
@@ -1260,7 +1292,6 @@ pub fn synthesize_cues(
                     }
                 }
                 smooth_edges(&mut pcm);
-                let mut frs = renderer.into_frames();
                 for f in &mut frs {
                     f.t_sec += seg_start;
                     f.word = word_offset;

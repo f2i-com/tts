@@ -240,7 +240,16 @@ fn vocalic_spec_at(flat: &[Flat], idx: usize, forward: bool, cfg: &VoiceConfig) 
         return Some((s, nb, item.stress));
     }
     if matches!(nb, Ph::Y | Ph::W) {
-        return Some((*tables::spec(nb)?, nb, item.stress));
+        let mut s = *tables::spec(nb)?;
+        if nb == Ph::Y {
+            // Scale /j/ by the speaker's high-front /i/ vowel space so female /j/ stays inside
+            // her tract resonances instead of jumping ~570 Hz above /i/ in F3.
+            let m = cfg.vowel_shape(0);
+            s.f1 *= m[0];
+            s.f2 *= m[1];
+            s.f3 *= m[2];
+        }
+        return Some((s, nb, item.stress));
     }
     if !forward && matches!(nb, Ph::L | Ph::R) {
         let mut s = *tables::spec(nb)?;
@@ -284,6 +293,9 @@ fn apply_vowel_context(base: Ph, next_base: Ph, cfg: &VoiceConfig, s: &mut Spec)
         s.f2 *= 1.065;
     } else if base == Ph::UW && next_base == Ph::L {
         s.f2 *= tune("uwl_f2", if female { 0.80 } else { 0.85 });
+    } else if base == Ph::UW {
+        // Gentle American English GOOSE-fronting outside dark-/l/ codas.
+        s.f2 *= 1.08;
     }
 }
 
@@ -542,15 +554,25 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             // the earlier, least-squares-fitted size it was 0.85).
             let mut accent_boost = 0.0;
             if base_is_vowel {
-                let acc = tune("acc", if cfg.gender == crate::config::Gender::Female { 3.0 } else { 2.6 }) * expressiveness;
+                let female = cfg.gender == crate::config::Gender::Female;
+                let acc = tune(if female { "acc_f" } else { "acc_m" }, tune("acc", if female { 3.20 } else { 3.10 })) * expressiveness;
                 let wander = tune("acc_wander", 0.07) * variation * expressiveness.min(1.0);
                 if item.stress == 1 && item.is_nuclear_word {
-                    accent_boost = tune("acc_nuc", 0.10) * acc + wander * rng.gauss();
+                    if clause.is_yes_no_question {
+                        // English yes/no questions carry a ToBI L* nuclear accent ahead of the
+                        // H-H% boundary rise rather than a high H* peak that drops at the end.
+                        accent_boost = -0.025 * acc + wander * rng.gauss();
+                    } else {
+                        accent_boost = tune("acc_nuc", 0.10) * acc + wander * rng.gauss();
+                    }
                 } else if item.is_light {
                     // said in full, but passed over by the melody
                     accent_boost = -tune("acc_light", 0.0) * acc;
                 } else if item.stress == 1 && item.is_content {
-                    let alternate = if (content_seen as i32) % 2 == 1 {
+                    let ds = tune(if female { "downstep_f" } else { "downstep_m" }, tune("downstep", if female { 0.14 } else { 0.0 }));
+                    let alternate = if ds > 0.0 {
+                        (1.0 - ds).powf(content_seen.min(4.0))
+                    } else if (content_seen as i32) % 2 == 1 {
                         tune("acc_alt", 0.85)
                     } else {
                         1.0
@@ -831,7 +853,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 let loc_f1 = st.f1;
                 let (close_f2, close_f3, _) =
                     place_locus_ext(st.place, &v_close, (st.f2, st.f3), st.b_f1);
-                let (mut loc_f2, loc_f3, mut burst_f1) =
+                let (mut loc_f2, mut loc_f3, mut burst_f1) =
                     place_locus_ext(st.place, &v_rel, (st.f2, st.f3), st.b_f1);
 
                 let same_word_next = i + 1 < n_phones && flat[i + 1].word == item.word;
@@ -889,7 +911,10 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 segments.push(seg_close);
 
                 if next_base != base && !next_is_stop {
-                    let v_target: &Spec = if next_is_sonorant && !(matches!(base, Ph::CH | Ph::JH) && !same_word_next) {
+                    let v_target: &Spec = if next_is_sonorant
+                        && next_base != Ph::Y
+                        && !(matches!(base, Ph::CH | Ph::JH) && !same_word_next)
+                    {
                         tables::spec(next_base).unwrap_or(v_adj)
                     } else {
                         v_adj
@@ -903,12 +928,22 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                         loc_f2 = clamp(loc_f2, 1240.0, 1520.0);
                         burst_f1 = tune("velar_r_burst", 1500.0);
                     } else if st.place == Place::Velar && next_base == Ph::L {
-                        // Before /l/ ("glue", "clear", "clean"), keep velar burst above labial /b/.
+                        // Before /l/ ("glue", "clear", "clean"), keep velar burst above labial /b/
+                        // and pinch F3 toward F2 so dark /l/ doesn't turn /g/ into /b/.
                         loc_f2 = clamp(loc_f2, 1550.0, 1820.0);
                         burst_f1 = burst_f1.max(1750.0);
+                        loc_f3 = clamp(loc_f2 + 380.0, 2050.0, 2280.0);
+                    } else if st.place == Place::Velar && next_base == Ph::Y {
+                        // Palatalized velar before /j/ ("excuse", "cute", "cube", "curious").
+                        loc_f2 = loc_f2.max(2180.0);
+                        loc_f3 = 2640.0;
+                        burst_f1 = burst_f1.max(2550.0);
                     } else if st.place == Place::Labial && matches!(next_base, Ph::L | Ph::R | Ph::W) {
                         // Closed-lip release into /l r w/ ("playing", "spring", "blue"): deep labial dip.
                         loc_f2 = loc_f2.min(820.0);
+                    } else if st.place == Place::Labial && prev_base == Ph::R {
+                        // Post-rhotic labial ("garbage", "harbor"): keep bilabial locus below alveolar /d/.
+                        loc_f2 = loc_f2.min(1120.0);
                     }
                     let voiced_like = st.voiced || intervocalic_alveolar;
                     let tr_affric = base == Ph::T
@@ -955,11 +990,13 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                         0.0
                     };
                     // A voiced stop or /jh/ keeps its voice bar going through a final or pre-consonant release.
-                    seg_burst.s.avb = if is_voiceless_obs(next_base) {
-                        0.14
-                    } else if base == Ph::JH && !whisper {
+                    seg_burst.s.avb = if !voiced_like || whisper {
+                        0.0
+                    } else if is_voiceless_obs(next_base) {
+                        0.04
+                    } else if base == Ph::JH {
                         0.35
-                    } else if voiced_like && !whisper && seg_burst.s.av == 0.0 {
+                    } else if seg_burst.s.av == 0.0 {
                         0.30
                     } else {
                         0.0
@@ -972,7 +1009,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                         Ph::K => tune("rel_k", 1.0),
                         Ph::G => tune("rel_g", if prev_base == Ph::SIL || i == 0 { 1.20 } else { 1.0 }),
                         _ => 1.0,
-                    } * if next_is_obstruent_or_nasal { tune("cons_release", 1.0) } else { 1.0 };
+                    } * if next_is_obstruent_or_nasal { tune("cons_release", 1.0) } else { 1.0 }
+                        * if item.is_word_final && next_base == Ph::HH { 0.40 } else { 1.0 };
                     seg_burst.s.af = st.burst_af
                         * release
                         * crispness
@@ -1135,7 +1173,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             // people (tools/eval.py levels); 3 dB of that is made up here. The simulated
             // folds need no such help: their low end carries the murmur at its real level.
             if matches!(base, Ph::M | Ph::N | Ph::NG) && !cfg.folds {
-                seg.s.av *= tune("nasal_level", 1.41);
+                let nas_def = if cfg.gender == crate::config::Gender::Female { 1.41 } else { 1.70 };
+                seg.s.av *= tune("nasal_level", nas_def);
             }
             if base == Ph::HH && next_base == Ph::Y {
                 // Palatal [ç] before /j/ ("huge", "human"): high front cavity, voiceless, crisp.
@@ -1152,8 +1191,16 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                     seg.breathy_h = 0.0;
                     seg.s.av = 0.14;
                 } else {
-                    seg.breathy_h = tune("h_voice", if cfg.gender == crate::config::Gender::Female { 0.0 } else { 0.25 });
+                    seg.breathy_h = tune("h_voice", 0.35);
                 }
+            }
+            if base == Ph::Y {
+                // Match the speaker's high-front /i/ vowel space and compensate low-F1 cascade attenuation.
+                let m = cfg.vowel_shape(0);
+                seg.s.f1 *= m[0];
+                seg.s.f2 *= m[1];
+                seg.s.f3 *= m[2];
+                seg.s.av *= 1.15;
             }
             if let Some(vi) = crate::config::vowel_index(base) {
                 let m = cfg.vowel_shape(vi);
@@ -1196,6 +1243,10 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 // CURE (/j uh r/: "curious", "curiously"): keep F1 open enough to stay distinct from /uw/.
                 seg.s.f1 *= 1.08;
             }
+            if base == Ph::UW && prev_base == Ph::Y && next_base != Ph::L {
+                // Palatalized /ju/ ("view", "few", "cute", "music") fronts further into [ʉ].
+                seg.s.f2 *= 1.15;
+            }
             // "too", "do", "new", "soon": after a coronal consonant the tongue body is still
             // forward when /u/ begins, and glides back (skipped after /y/, which already glides
             // from 2320 Hz, and before dark /l/ as in "tool", "cool", "fool").
@@ -1203,7 +1254,10 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 && next_base != Ph::L
                 && matches!(prev_base, Ph::T | Ph::D | Ph::N | Ph::S | Ph::Z | Ph::SH | Ph::ZH | Ph::CH | Ph::JH | Ph::TH | Ph::DH)
             {
-                let start = tune("uw_start", 1.35);
+                if matches!(prev_base, Ph::JH | Ph::CH) {
+                    seg.s.f3 *= 1.08;
+                }
+                let start = tune("uw_start", 1.20);
                 if start > 1.0 {
                     let end = seg.s;
                     seg.s.f2 *= start;
@@ -1268,7 +1322,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 }
             }
             if base == Ph::V {
-                let v_def = if cfg.gender == crate::config::Gender::Female { 0.62 } else { 0.50 };
+                let v_def = if cfg.gender == crate::config::Gender::Female { 0.24 } else { 0.50 };
                 seg.s.af *= tune("v_af", v_def);
                 if next_base.is_vowel() {
                     let v_nx = peek_adjacent_vowel_spec(&flat, i);
@@ -1299,8 +1353,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                     seg.s.f2 = tune("l_ons_f2", 1020.0);
                     seg.s.f3 = tune("l_ons_f3", 2860.0);
                 }
-                let l_default = if cfg.gender == crate::config::Gender::Female { 1.06 } else { 1.0 };
-                seg.s.av *= tune("l_av", l_default);
+                // Compensate cascade low-F1 attenuation on /l/ (measured ~5 dB under vowels).
+                seg.s.av *= tune("l_av", 1.15);
             }
             if base == Ph::DH {
                 seg.s.af *= tune("dh_af", 0.85);
@@ -1413,7 +1467,9 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             && (clause.words.len() >= 5 || clause.words.len() <= 2)
             && variation > 0.0
             && rng.uniform() < tune("comma_run_on", 0.9) * variation.min(0.5);
-        let pause_ms = if clause.punc == ',' {
+        let pause_ms = if clause.punc == crate::plan::MINOR_BREAK {
+            tune("minor_pause_ms", 20.0)
+        } else if clause.punc == ',' {
             if run_on { 55.0 } else { 105.0 }
         } else if clause.punc == ';' || clause.punc == ':' {
             140.0

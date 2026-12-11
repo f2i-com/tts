@@ -110,7 +110,7 @@ pub struct Drive {
 
 /// Area of the opening and mean depth of contact for a mean half-gap `g` that varies by
 /// `zip` along a length `l`. Both are smooth in `g`.
-#[inline]
+#[inline(always)]
 fn opening(g: f64, zip: f64, l: f64) -> (f64, f64) {
     let (hi, lo) = (g + 0.5 * zip, g - 0.5 * zip);
     if lo >= 0.0 {
@@ -118,7 +118,8 @@ fn opening(g: f64, zip: f64, l: f64) -> (f64, f64) {
     } else if hi <= 0.0 {
         (0.0, -g)
     } else {
-        (l * hi * hi / zip, lo * lo / (2.0 * zip))
+        let inv_zip = 1.0 / zip;
+        (l * hi * hi * inv_zip, 0.5 * lo * lo * inv_zip)
     }
 }
 
@@ -145,10 +146,54 @@ impl Motion {
     /// Advances by `dt` seconds; returns the flow.
     #[inline]
     pub fn step(&mut self, f: &Folds, d: &Drive, dt: f64) -> f64 {
+        let inv_dt = 1.0 / dt;
+        let b = f.inertance * inv_dt + f.resistance;
+        let inv_b = 1.0 / b;
+        let visc_const = 12.0 * VISCOSITY * (f.d1 + f.d2) * f.length * f.length;
+        let leak_k = d.leak * (2.0 / RHO).sqrt();
+        self.step_pre(
+            f,
+            d.tension,
+            d.pressure,
+            d.gap,
+            d.zip,
+            d.peel,
+            dt,
+            f.inertance * inv_dt,
+            inv_b,
+            visc_const,
+            leak_k,
+            f.length * f.d1,
+            f.length * f.d2,
+            dt / f.m1,
+            dt / f.m2,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_pre(
+        &mut self,
+        f: &Folds,
+        tension: f64,
+        pressure: f64,
+        gap: f64,
+        base_zip: f64,
+        peel: f64,
+        dt: f64,
+        inert_inv_dt: f64,
+        inv_b: f64,
+        visc_const: f64,
+        leak: f64,
+        ld1: f64,
+        ld2: f64,
+        dt_inv_m1: f64,
+        dt_inv_m2: f64,
+    ) -> f64 {
         // (parting or closing: by the edge that is the narrower, the one the air has to pass)
-        let zip = d.zip + d.peel * self.parting();
-        let (a1, pen1) = opening(self.x1 + d.gap, zip, f.length);
-        let (a2, pen2) = opening(self.x2 + d.gap, zip, f.length);
+        let zip = base_zip + peel * self.parting();
+        let (a1, pen1) = opening(self.x1 + gap, zip, f.length);
+        let (a2, pen2) = opening(self.x2 + gap, zip, f.length);
         let a_min = a1.min(a2).max(0.0);
 
         // The flow. The slit between the folds and the leak behind them share the pressure
@@ -156,37 +201,57 @@ impl Motion {
         // friction (which rounds off the end of each pulse); in the leak in the jet alone.
         // What is left of the lung pressure moves the air column above. One equation in
         // that pressure, solved at every step (stable however fast the slit shuts).
-        let b = f.inertance / dt + f.resistance;
-        let drive = d.pressure + f.inertance * self.flow / dt;
-        let (jet, slit) = if a_min > 1e-12 {
-            (0.5 * RHO / (a_min * a_min), 12.0 * VISCOSITY * (f.d1 + f.d2) * f.length * f.length / (a_min * a_min * a_min))
-        } else {
-            (0.0, 0.0)
-        };
-        let leak = d.leak * (2.0 / RHO).sqrt();
-        let (mut across, mut through) = (0.0, 0.0);
-        if drive > 0.0 && (a_min > 1e-12 || d.leak > 0.0) {
-            // (in the square root of the pressure the equation is convex and rising, so
-            // Newton's method cannot overshoot: a few steps from the last value settle it)
-            let top = drive.sqrt();
-            let mut y = if self.across > 0.0 { self.across.sqrt().min(top) } else { top };
-            for _ in 0..6 {
-                let root = (slit * slit + 4.0 * jet * y * y).sqrt();
-                let (flow_slit, slope_slit) = if a_min > 1e-12 { (2.0 * y * y / (slit + root), 2.0 * y / root) } else { (0.0, 0.0) };
-                let error = flow_slit + leak * y - (drive - y * y) / b;
-                let step = error / (slope_slit + leak + 2.0 * y / b);
-                y = (y - step).clamp(0.0, top);
-                if step.abs() < 1e-9 * top {
-                    break;
-                }
-            }
-            across = y * y;
+        let drive = pressure + inert_inv_dt * self.flow;
+        let mut across = 0.0;
+        let mut through = 0.0;
+        let mut y = 0.0;
+        let mut inv_amin2 = 0.0;
+        if drive > 0.0 {
             if a_min > 1e-12 {
-                through = 2.0 * across / (slit + (slit * slit + 4.0 * jet * across).sqrt());
+                let inv_amin = 1.0 / a_min;
+                inv_amin2 = inv_amin * inv_amin;
+                let jet = 0.5 * RHO * inv_amin2;
+                let slit = visc_const * inv_amin2 * inv_amin;
+                let slit2 = slit * slit;
+                let four_jet = 4.0 * jet;
+                let two_inv_b = 2.0 * inv_b;
+                // (in the square root of the pressure the equation is convex and rising, so
+                // Newton's method cannot overshoot: a few steps from the last value settle it)
+                let top = drive.sqrt();
+                y = if self.across > 0.0 { self.across.sqrt().min(top) } else { top };
+                let tol = 1e-7 * top;
+                let mut converged = false;
+                for _ in 0..6 {
+                    let y2 = y * y;
+                    let root = (slit2 + four_jet * y2).sqrt();
+                    let denom = slit + root;
+                    let inv_pr = 1.0 / (root * denom);
+                    let flow_slit = 2.0 * y2 * root * inv_pr;
+                    let slope_slit = 2.0 * y * denom * inv_pr;
+                    let error = flow_slit + leak * y - (drive - y2) * inv_b;
+                    let step = error / (slope_slit + leak + two_inv_b * y);
+                    let y_next = (y - step).clamp(0.0, top);
+                    if step.abs() < tol {
+                        through = (flow_slit + slope_slit * (y_next - y)).max(0.0);
+                        y = y_next;
+                        converged = true;
+                        break;
+                    }
+                    y = y_next;
+                }
+                across = y * y;
+                if !converged {
+                    through = 2.0 * across / (slit + (slit2 + four_jet * across).sqrt());
+                }
+            } else if leak > 0.0 {
+                // Closed slit, leak only: y^2 * inv_b + leak * y - drive * inv_b = 0.
+                let b_leak = leak / inv_b;
+                y = 0.5 * (-b_leak + (b_leak * b_leak + 4.0 * drive).sqrt());
+                across = y * y;
             }
         }
-        let flow = through + leak * across.sqrt();
-        let above = d.pressure - across;
+        let flow = through + leak * y;
+        let above = pressure - across;
         self.across = across;
         self.flow = flow;
 
@@ -195,19 +260,21 @@ impl Motion {
         let p1 = if a1 <= 0.0 {
             0.0
         } else if a_min <= 0.0 {
-            d.pressure
+            pressure
+        } else if a1 == a_min {
+            above.min(pressure)
         } else {
-            (above + 0.5 * RHO * through * through * (1.0 / (a_min * a_min) - 1.0 / (a1 * a1))).min(d.pressure)
+            (above + 0.5 * RHO * through * through * (inv_amin2 - 1.0 / (a1 * a1))).min(pressure)
         };
         let p2 = if a2 > 0.0 { above } else { 0.0 };
 
-        let q = d.tension;
+        let q = tension;
         let (k1, k2, kc) = (f.k1 * q, f.k2 * q, f.kc * q);
-        let f1 = f.length * f.d1 * p1 - k1 * self.x1 - f.r1 * self.v1 - kc * (self.x1 - self.x2) + f.collision * k1 * pen1;
-        let f2 = f.length * f.d2 * p2 - k2 * self.x2 - f.r2 * self.v2 - kc * (self.x2 - self.x1) + f.collision * k2 * pen2;
-        self.v1 += dt * f1 * q / f.m1;
+        let f1 = ld1 * p1 - k1 * self.x1 - f.r1 * self.v1 - kc * (self.x1 - self.x2) + f.collision * k1 * pen1;
+        let f2 = ld2 * p2 - k2 * self.x2 - f.r2 * self.v2 - kc * (self.x2 - self.x1) + f.collision * k2 * pen2;
+        self.v1 += f1 * q * dt_inv_m1;
         self.x1 += dt * self.v1;
-        self.v2 += dt * f2 * q / f.m2;
+        self.v2 += f2 * q * dt_inv_m2;
         self.x2 += dt * self.v2;
         flow
     }
@@ -231,16 +298,32 @@ pub struct Steady {
 /// Lets the folds settle for `settle` seconds and measures the next `measure` seconds.
 pub fn steady(f: &Folds, d: &Drive, rate: f64, settle: f64, measure: f64) -> Steady {
     let dt = 1.0 / rate;
+    let inv_dt = 1.0 / dt;
+    let inert_inv_dt = f.inertance * inv_dt;
+    let inv_b = 1.0 / (inert_inv_dt + f.resistance);
+    let visc_const = 12.0 * VISCOSITY * (f.d1 + f.d2) * f.length * f.length;
+    let leak_k = d.leak * (2.0 / RHO).sqrt();
+    let ld1 = f.length * f.d1;
+    let ld2 = f.length * f.d2;
+    let dt_inv_m1 = dt / f.m1;
+    let dt_inv_m2 = dt / f.m2;
     let mut m = Motion { x1: 1e-5, ..Motion::default() };
     for _ in 0..(settle * rate) as usize {
-        m.step(f, d, dt);
+        m.step_pre(
+            f, d.tension, d.pressure, d.gap, d.zip, d.peel, dt,
+            inert_inv_dt, inv_b, visc_const, leak_k, ld1, ld2, dt_inv_m1, dt_inv_m2,
+        );
     }
     let n = (measure * rate) as usize;
     let (mut open, mut peak, mut sum, mut sq, mut fall) = (0usize, 0.0f64, 0.0, 0.0, 0.0f64);
     let (mut mean_x, mut above, mut first, mut last, mut cycles) = (m.x1, false, None, 0usize, 0usize);
     let mut prev = m.flow;
+    let alpha_mx = 40.0 * dt;
     for i in 0..n {
-        let u = m.step(f, d, dt);
+        let u = m.step_pre(
+            f, d.tension, d.pressure, d.gap, d.zip, d.peel, dt,
+            inert_inv_dt, inv_b, visc_const, leak_k, ld1, ld2, dt_inv_m1, dt_inv_m2,
+        );
         let zip = d.zip + d.peel * m.parting();
         let (a1, _) = opening(m.x1 + d.gap, zip, f.length);
         let (a2, _) = opening(m.x2 + d.gap, zip, f.length);
@@ -254,7 +337,7 @@ pub fn steady(f: &Folds, d: &Drive, rate: f64, settle: f64, measure: f64) -> Ste
         sq += rate_of_change * rate_of_change;
         fall = fall.max(-rate_of_change);
         // cycles: the lower edge passing its own average on the way out
-        mean_x += (m.x1 - mean_x) * (40.0 * dt);
+        mean_x += (m.x1 - mean_x) * alpha_mx;
         let now = m.x1 > mean_x;
         if now && !above {
             if first.is_none() {
@@ -284,7 +367,9 @@ pub fn steady(f: &Folds, d: &Drive, rate: f64, settle: f64, measure: f64) -> Ste
 /// Length of the low-pass that brings the simulation down to the audio rate, and its delay
 /// in audio samples.
 const TAPS: usize = 24 * OVERSAMPLE + 1;
+const HALF_TAPS: usize = TAPS / 2;
 const FLOW_DELAY: usize = (TAPS - 1) / (2 * OVERSAMPLE);
+const QUIET_TICKS_DONE: u16 = (TAPS / OVERSAMPLE + 2) as u16;
 
 /// The folds of one voice, ready for the renderer: which tension gives which pitch, and
 /// how loud they are.
@@ -297,10 +382,22 @@ pub struct Larynx {
     pitch_map: Vec<(f64, f64)>,
     /// Brings the rate of change of the flow to a root mean square of 1 at the usual drive.
     scale: f64,
-    /// The usual peak flow, m^3/s.
-    peak_flow: f64,
-    taps: [f64; TAPS],
+    /// Reciprocal of usual peak flow.
+    inv_peak_flow: f64,
+    taps: [f32; TAPS],
     step: f64,
+    inv_dt: f64,
+    alpha_p: f64,
+    alpha_g: f64,
+    alpha_mx: f64,
+    inert_inv_dt: f64,
+    inv_b: f64,
+    visc_const: f64,
+    leak_k: f64,
+    ld1: f64,
+    ld2: f64,
+    dt_inv_m1: f64,
+    dt_inv_m2: f64,
 }
 
 /// The folds in motion: carried from one audio sample to the next.
@@ -309,8 +406,9 @@ pub struct Voicing {
     motion: Motion,
     pressure: f64,
     gap: f64,
-    /// The last `TAPS` rates of change of the flow, at the simulation rate.
-    history: [f64; TAPS],
+    /// Mirrored circular buffer of the last `TAPS` flow derivatives at simulation rate,
+    /// allowing contiguous branch-free symmetric FIR convolution.
+    history: [f32; TAPS * 2],
     at: usize,
     /// The flow of the last few audio samples: it is handed out as late as the low-pass
     /// makes its rate of change.
@@ -327,6 +425,8 @@ pub struct Voicing {
     /// The pitch last asked for and the tension that gives it (looked up only when it changes).
     pitch: f64,
     tension: f64,
+    /// Consecutive quiet audio ticks with zero lung drive; once past the FIR length we can skip work.
+    quiet_ticks: u16,
     /// Counts the cycles (the renderer makes every other one late and weak in creak).
     pub cycle: u32,
 }
@@ -337,7 +437,7 @@ impl Default for Voicing {
             motion: Motion::default(),
             pressure: 0.0,
             gap: 1e-3,
-            history: [0.0; TAPS],
+            history: [0.0; TAPS * 2],
             at: 0,
             flows: [0.0; FLOW_DELAY],
             flow_at: 0,
@@ -348,6 +448,7 @@ impl Default for Voicing {
             trim: 1.0,
             pitch: 0.0,
             tension: 1.0,
+            quiet_ticks: QUIET_TICKS_DONE,
             cycle: 0,
         }
     }
@@ -372,11 +473,35 @@ impl Larynx {
         if pitch_map.is_empty() {
             pitch_map.push((pitch, 1.0));
         }
-        let mut larynx = Larynx { folds, usual, pitch_map, scale: 1.0, peak_flow: 1e-4, taps: [0.0; TAPS], step: 1.0 / sim_rate };
+        let step = 1.0 / sim_rate;
+        let inv_dt = sim_rate;
+        let inert_inv_dt = folds.inertance * inv_dt;
+        let mut larynx = Larynx {
+            folds,
+            usual,
+            pitch_map,
+            scale: 1.0,
+            inv_peak_flow: 1e4,
+            taps: [0.0; TAPS],
+            step,
+            inv_dt,
+            alpha_p: step / 0.004,
+            alpha_g: step / 0.008,
+            alpha_mx: 60.0 * step,
+            inert_inv_dt,
+            inv_b: 1.0 / (inert_inv_dt + folds.resistance),
+            visc_const: 12.0 * VISCOSITY * (folds.d1 + folds.d2) * folds.length * folds.length,
+            leak_k: usual.leak * (2.0 / RHO).sqrt(),
+            ld1: folds.length * folds.d1,
+            ld2: folds.length * folds.d2,
+            dt_inv_m1: step / folds.m1,
+            dt_inv_m2: step / folds.m2,
+        };
         let at_pitch = steady(&folds, &Drive { tension: larynx.tension_for(pitch), ..usual }, sim_rate, 0.08, 0.08);
         let reference = steady(&folds, &Drive { tension: pitch / 150.0, ..standard }, sim_rate, 0.08, 0.08);
         larynx.scale = 1.0 / at_pitch.rms_rate.max(0.3 * reference.rms_rate).max(1e-6);
-        larynx.peak_flow = at_pitch.peak_flow.max(0.3 * reference.peak_flow).max(1e-9);
+        let peak_flow = at_pitch.peak_flow.max(0.3 * reference.peak_flow).max(1e-9);
+        larynx.inv_peak_flow = 1.0 / peak_flow;
         // a windowed-sinc low-pass just under half the audio rate (Kaiser window, -60 dB)
         let cutoff = 0.45 / OVERSAMPLE as f64;
         let bessel = |x: f64| {
@@ -389,16 +514,17 @@ impl Larynx {
             sum
         };
         let (beta, mid) = (5.65, (TAPS - 1) as f64 / 2.0);
+        let mut raw_taps = [0.0f64; TAPS];
         let mut total = 0.0;
-        for (i, tap) in larynx.taps.iter_mut().enumerate() {
+        for (i, tap) in raw_taps.iter_mut().enumerate() {
             let t = i as f64 - mid;
             let sinc = if t == 0.0 { 2.0 * cutoff } else { (std::f64::consts::TAU * cutoff * t).sin() / (std::f64::consts::PI * t) };
             let window = bessel(beta * (1.0 - (t / mid) * (t / mid)).max(0.0).sqrt()) / bessel(beta);
             *tap = sinc * window;
             total += *tap;
         }
-        for tap in larynx.taps.iter_mut() {
-            *tap /= total;
+        for (dst, &src) in larynx.taps.iter_mut().zip(raw_taps.iter()) {
+            *dst = (src / total) as f32;
         }
         larynx
     }
@@ -421,12 +547,8 @@ impl Larynx {
         (self.pitch_map[0].0, self.pitch_map[self.pitch_map.len() - 1].0)
     }
 
-    /// One audio sample. `pitch` is the pitch asked for, `pressure` and `gap` the drive at
-    /// this instant (the folds follow them with a little delay), `skew` a factor on the
-    /// tension of this cycle. Returns the excitation (rate of change of the flow, 1 = the
-    /// usual loudness), the flow relative to its usual peak, and whether a new cycle began.
-    #[inline]
-    pub fn tick(&self, v: &mut Voicing, pitch: f64, pressure: f64, gap: f64, skew: f64) -> (f64, f64, bool) {
+    #[inline(always)]
+    fn advance_steps(&self, v: &mut Voicing, pitch: f64, pressure: f64, gap: f64, skew: f64) -> (f64, bool) {
         let dt = self.step;
         if pitch != v.pitch {
             v.pitch = pitch;
@@ -436,16 +558,33 @@ impl Larynx {
         let mut began = false;
         for _ in 0..OVERSAMPLE {
             // lungs and the muscles that hold the folds together are slow: 4 and 8 ms
-            v.pressure += (pressure - v.pressure) * (dt / 0.004);
-            v.gap += (gap - v.gap) * (dt / 0.008);
-            let drive = Drive { tension, pressure: v.pressure, gap: v.gap, ..self.usual };
+            v.pressure += (pressure - v.pressure) * self.alpha_p;
+            v.gap += (gap - v.gap) * self.alpha_g;
             let before = v.motion.flow;
-            let flow = v.motion.step(&self.folds, &drive, dt);
+            let flow = v.motion.step_pre(
+                &self.folds,
+                tension,
+                v.pressure,
+                v.gap,
+                self.usual.zip,
+                self.usual.peel,
+                dt,
+                self.inert_inv_dt,
+                self.inv_b,
+                self.visc_const,
+                self.leak_k,
+                self.ld1,
+                self.ld2,
+                self.dt_inv_m1,
+                self.dt_inv_m2,
+            );
             v.at = if v.at + 1 == TAPS { 0 } else { v.at + 1 };
-            v.history[v.at] = (flow - before) / dt;
+            let r = ((flow - before) * self.inv_dt) as f32;
+            v.history[v.at] = r;
+            v.history[v.at + TAPS] = r;
 
             // pitch keeping: time each cycle and correct the tension for the next
-            v.mean_x += (v.motion.x1 - v.mean_x) * (60.0 * dt);
+            v.mean_x += (v.motion.x1 - v.mean_x) * self.alpha_mx;
             v.since += 1.0;
             v.asked += pitch;
             let outside = v.motion.x1 > v.mean_x;
@@ -467,17 +606,60 @@ impl Larynx {
             }
             v.outside = outside;
         }
-        // band-limit to the audio rate
-        let mut rate = 0.0;
-        let mut k = v.at;
-        for tap in self.taps.iter() {
-            rate += tap * v.history[k];
-            k = if k == 0 { TAPS - 1 } else { k - 1 };
-        }
         let flow = v.flows[v.flow_at];
         v.flows[v.flow_at] = v.motion.flow;
         v.flow_at = if v.flow_at + 1 == FLOW_DELAY { 0 } else { v.flow_at + 1 };
-        ((rate * self.scale).clamp(-30.0, 30.0), (flow / self.peak_flow).min(1.5), began)
+        (flow, began)
+    }
+
+    /// One audio sample. `pitch` is the pitch asked for, `pressure` and `gap` the drive at
+    /// this instant (the folds follow them with a little delay), `skew` a factor on the
+    /// tension of this cycle. Returns the excitation (rate of change of the flow, 1 = the
+    /// usual loudness), the flow relative to its usual peak, and whether a new cycle began.
+    #[inline]
+    pub fn tick(&self, v: &mut Voicing, pitch: f64, pressure: f64, gap: f64, skew: f64) -> (f64, f64, bool) {
+        if pressure == 0.0 && v.quiet_ticks >= QUIET_TICKS_DONE {
+            v.since += OVERSAMPLE as f64;
+            if v.since * self.step > 0.04 {
+                v.trim = 1.0;
+                v.since = 0.0;
+                v.asked = 0.0;
+            }
+            return (0.0, 0.0, false);
+        }
+        let (flow, began) = self.advance_steps(v, pitch, pressure, gap, skew);
+        if pressure == 0.0
+            && v.pressure < 1e-6
+            && v.motion.flow.abs() < 1e-12
+            && v.motion.x1.abs() < 1e-9
+            && v.motion.v1.abs() < 1e-9
+            && v.motion.x2.abs() < 1e-9
+            && v.motion.v2.abs() < 1e-9
+        {
+            v.quiet_ticks = v.quiet_ticks.saturating_add(1);
+            if v.quiet_ticks >= QUIET_TICKS_DONE {
+                v.history.fill(0.0);
+                v.flows.fill(0.0);
+                v.motion = Motion::default();
+                v.pressure = 0.0;
+                return (0.0, 0.0, began);
+            }
+        } else {
+            v.quiet_ticks = 0;
+        }
+        // Symmetric windowed-sinc FIR low-pass (4-way unrolled, branch-free over mirrored ring)
+        let win: &[f32; TAPS] = (&v.history[v.at + 1..v.at + 1 + TAPS]).try_into().unwrap();
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut i = 0;
+        while i < HALF_TAPS {
+            s0 += self.taps[i] * (win[i] + win[TAPS - 1 - i]);
+            s1 += self.taps[i + 1] * (win[i + 1] + win[TAPS - 2 - i]);
+            s2 += self.taps[i + 2] * (win[i + 2] + win[TAPS - 3 - i]);
+            s3 += self.taps[i + 3] * (win[i + 3] + win[TAPS - 4 - i]);
+            i += 4;
+        }
+        let rate = (self.taps[HALF_TAPS] * win[HALF_TAPS] + (s0 + s1) + (s2 + s3)) as f64;
+        ((rate * self.scale).clamp(-30.0, 30.0), (flow * self.inv_peak_flow).min(1.5), began)
     }
 
     /// Whether the folds are at rest: no air is passing and nothing moves.
@@ -494,8 +676,9 @@ impl Larynx {
         }
         v.pressure = pressure;
         v.gap = gap;
+        v.quiet_ticks = 0;
         for _ in 0..(seconds / (self.step * OVERSAMPLE as f64)) as usize {
-            self.tick(v, pitch, pressure, gap, 1.0);
+            self.advance_steps(v, pitch, pressure, gap, 1.0);
         }
     }
 }

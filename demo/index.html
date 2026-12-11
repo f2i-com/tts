@@ -158,6 +158,14 @@
             <button id="download" disabled title="Save as a 24 kHz 16-bit mono WAV file">Download WAV</button>
           </div>
           <div class="transport-checks">
+            <label class="num-field" title="Choose pure physical vocal-tract DSP, ultra-light 185 KB Bark polish, or the 13 MB pure-Rust CPU neural voice + vocal SFX model">
+              <span>Overlay</span>
+              <select id="overlaySelect" aria-label="Voice overlay mode">
+                <option value="none">Vocal tract (DSP)</option>
+                <option value="bark">Bark polish (185 KB)</option>
+                <option value="neural">Neural voice + SFX (13 MB CPU)</option>
+              </select>
+            </label>
             <label class="check" title="Repeat until stopped"><input type="checkbox" id="loopCheck"><span>Loop</span></label>
           </div>
         </div>

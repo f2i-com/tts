@@ -214,6 +214,50 @@ fn shape_transitions(
         }
     }
 
+    // Öhman (1966) vowel-to-vowel coarticulation across a single intervening consonant:
+    // the tongue body anticipates V2 at the end of V1 and carries V1 into the start of V2.
+    let vv_coart = tune("vv_coart", 0.10);
+    if vv_coart > 0.0 {
+        for k in 1..n_seg.saturating_sub(1) {
+            if matches!(classes[k], Class::Pause | Class::Vowel) {
+                continue;
+            }
+            // Find nearest preceding vowel (skipping a stop's closure/release sub-segments).
+            let mut prev_v = k - 1;
+            if classes[prev_v] == Class::Closure && prev_v > 0 {
+                prev_v -= 1;
+            }
+            let mut next_v = k + 1;
+            if matches!(classes[next_v], Class::Release) && next_v + 1 < n_seg {
+                next_v += 1;
+            }
+            if classes[prev_v] != Class::Vowel || classes[next_v] != Class::Vowel {
+                continue;
+            }
+            if segs[prev_v].clause_idx != segs[next_v].clause_idx || segs[prev_v].clause_idx < 0 {
+                continue;
+            }
+            // Labials allow the tongue body to move most freely; velars constrain it most.
+            let c_w = match segs[k].phone {
+                Ph::P | Ph::B | Ph::M | Ph::F | Ph::V => 1.0,
+                Ph::T | Ph::D | Ph::N | Ph::S | Ph::Z | Ph::TH | Ph::DH => 0.7,
+                _ => 0.4,
+            } * vv_coart;
+            let v1 = raw[(bounds[prev_v].0 + bounds[prev_v].1) / 2];
+            let v2 = raw[(bounds[next_v].0 + bounds[next_v].1) / 2];
+            if let Some((_, ref mut vb)) = right[prev_v] {
+                for j in 0..3 {
+                    vb[j] += (v2[j] - vb[j]) * c_w;
+                }
+            }
+            if let Some((_, ref mut vb)) = left[next_v] {
+                for j in 0..3 {
+                    vb[j] += (v1[j] - vb[j]) * c_w;
+                }
+            }
+        }
+    }
+
     // Undershoot: a vowel that is over quickly never gets all the way to its target - the
     // tongue is still on its way from the previous sound and already leaving for the next.
     let mut raw = raw;
@@ -293,9 +337,7 @@ fn shape_transitions(
 
 pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     let female = cfg.gender == Gender::Female;
-    // (the female /h/ was too faint against her vowels: sentences full of "he", "her", "had"
-    // were the ones a listening model marked down most)
-    let h_noise = tune("h_noise", if female { 1.4 } else { 1.0 });
+    let h_noise = tune("h_noise", 0.95);
     let zv_bar = tune("zv_bar", 1.0);
     // How breathy the very end of a phrase gets.
     let tail_lax = tune("tail_lax", 0.42);
@@ -336,7 +378,11 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     let acc_peak = tune("acc_peak", 0.30);
     let dip_hold = tune("dip_hold", 0.22);
     let dip_reach = tune("dip_reach", 0.94);
-    let v_onset_lift = if cfg.folds { 0.0 } else { tune("v_onset_lift", 1.0) };
+    let fric_edge = tune("fric_edge", 0.22);
+    let fric_pow = tune("fric_pow", 0.75);
+    let fric_peak = tune("fric_peak", 1.18);
+    let nasal_ramp = tune("nasal_ramp", 0.85);
+    let v_onset_lift = if cfg.folds { 0.0 } else { tune("v_onset_lift", if female { 1.0 } else { 0.75 }) };
 
     // Pass 1: frames + per-clause timing and accent centres.
     let mut clause_spans: Vec<ClauseSpan> = timeline
@@ -440,7 +486,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                 let non_falling_tail = c_idx >= 0
                     && (c_idx as usize) < clause_spans.len()
                     && (clause_spans[c_idx as usize].meta.is_yes_no_question
-                        || matches!(clause_spans[c_idx as usize].meta.punc, ',' | ';' | ':'));
+                        || matches!(clause_spans[c_idx as usize].meta.punc, ',' | ';' | ':' | '·'));
                 if seg.is_phrase_tail && u > 0.55 {
                     let tail_frac = (u - 0.55) / 0.45;
                     if non_falling_tail {
@@ -455,7 +501,8 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                     creak = tail_creak * clamp((u - creak_from) / 0.15, 0.0, 1.0);
                 }
             } else if seg.shape == Shape::Fric {
-                let f_env = 0.48 + 0.62 * (PI * u).sin();
+                let s_u = (PI * u).sin().max(0.0);
+                let f_env = fric_edge + (fric_peak - fric_edge) * if fric_pow == 1.0 { s_u } else { s_u.powf(fric_pow) };
                 seg_af *= f_env;
                 if seg.voiced_part < 1.0 {
                     // the voice dies away over 30% of the sound around the given point
@@ -501,6 +548,12 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
 
             let mut seg_nasal = s.nasal;
             let mut seg_velum = s.velum;
+            if nasal_ramp > 0.0 && seg.shape == Shape::Vowel && seg_nasal > 0.10 && seg_nasal < 0.50 {
+                // Anticipatory velar lowering: keep vowel onset crisp, ramp nasality smoothly
+                // into the following nasal consonant rather than flat across the entire vowel.
+                let ramp = (0.20 + 1.45 * u * u).min(1.85);
+                seg_nasal = (seg_nasal * (1.0 - nasal_ramp + nasal_ramp * ramp)).min(0.45);
+            }
             if seg_av > 0.4 && seg_nasal < base_nasality {
                 seg_nasal = base_nasality;
                 seg_velum = seg_velum.max(base_nasality * 0.85);
@@ -613,14 +666,14 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     // of a real voice, and the monotone that goes with it.)
     let t_first = tune("f0_first", 0.058);
     let t_comma = tune("comma_tone", -0.08);
-    let t_decl = tune("decl", if female { 0.40 } else { 0.38 });
+    let t_decl = tune("decl", 0.50);
     let t_fall = tune("fall", if female { 1.0 } else { 1.35 });
-    let t_rise = tune("rise", if female { 1.15 } else { 1.22 });
-    let t_on_first = tune("on_first", 0.42);
+    let t_rise = tune("rise", 0.95);
+    let t_on_first = tune("on_first", 0.33);
     let t_on_reset = tune("on_reset", 0.14);
     let t_on_tau = tune("on_tau", 0.5);
-    let t_fall_from = tune("fall_from", 0.85);
-    let t_q_from = tune("q_from", 0.83);
+    let t_fall_from = tune(if female { "fall_from_f" } else { "fall_from_m" }, tune("fall_from", if female { 0.76 } else { 0.80 }));
+    let t_q_from = tune("q_from", 0.77);
     let t_wh_fall = tune("wh_fall", 0.22);
     let t_excl_lift = tune("excl_lift", 0.22);
     let t_excl_fall = tune("excl_fall", 0.45);
@@ -671,11 +724,20 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
         // Phrase onset arch + declination (longer phrases drift further down in total)
         let (s_start, _) = sent_of[ci as usize];
         let sentence_start = ci as usize == s_start;
-        let mut on_amp = if sentence_start { t_on_first } else { t_on_reset };
+        let prev_is_minor = ci > 0 && clause_spans[ci as usize - 1].meta.punc == crate::plan::MINOR_BREAK;
+        let mut on_amp = if sentence_start {
+            t_on_first
+        } else if prev_is_minor {
+            t_on_reset * 0.65
+        } else {
+            t_on_reset
+        };
         if meta.is_yes_no_question {
             on_amp *= 0.25;
         } else if meta.is_exclaim {
             on_amp *= 0.45;
+        } else if meta.is_question {
+            on_amp *= tune("wh_on_scale", 0.45);
         }
         let onset_rise_tau = if meta.is_exclaim { 0.11 } else { 0.05 };
         let onset_arch = if t_on_tau > 0.0 {
@@ -694,53 +756,64 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
         let drift = (1.0 - t_decl_shape) * pos_frac + t_decl_shape * pos_frac * pos_frac;
         let mut phrase_log = (first_boost + onset_arch - decline * drift) * expressiveness;
 
-        // Boundary tones
+        // Boundary tones (anchored in time on long clauses so the final phrase fall/rise
+        // stays on the nuclear foot instead of dragging 3-4 words early).
+        let fall_max_sec = 0.65;
         if meta.is_yes_no_question {
-            // yes/no question (ToBI L* H-H%): dip into the nuclear syllable, then rise cleanly
-            if pos_b > 0.58 && pos_b <= 0.88 {
-                let dip = ((pos_b - 0.58) / 0.30 * PI).sin();
-                phrase_log -= 0.13 * dip * expressiveness;
+            // Clean ToBI L* H-H%: gentle pre-nuclear dip, then a monotonic rise over the final
+            // ~0.44 s peaking at the end of the utterance.
+            let rise_start = t_q_from.max(1.0 - 0.44 / voiced_dur).min(0.90);
+            let dip_end = (rise_start + 0.04).min(0.94);
+            let dip_start = (rise_start - 0.24).max(0.45);
+            if pos_b > dip_start && pos_b <= dip_end {
+                let dip = ((pos_b - dip_start) / (dip_end - dip_start).max(0.05) * PI).sin();
+                phrase_log -= 0.08 * dip * expressiveness;
             }
-            if pos_b > t_q_from {
-                let q = (pos_b - t_q_from) / (1.0 - t_q_from);
-                phrase_log += 0.34 * t_rise * q.powf(1.25) * expressiveness;
+            if pos_b > rise_start {
+                let q = (pos_b - rise_start) / (1.0 - rise_start).max(0.05);
+                phrase_log += 0.32 * t_rise * q.powf(1.15) * expressiveness;
             }
         } else if meta.is_question {
             // wh-question: early peak on the wh-word, then a gentle fall (less deep than a statement)
-            if pos_b > 0.72 {
-                let qw = (pos_b - 0.72) / 0.28;
+            let wh_from = 0.72f64.max(1.0 - fall_max_sec / voiced_dur).min(0.92);
+            if pos_b > wh_from {
+                let qw = (pos_b - wh_from) / (1.0 - wh_from).max(0.05);
                 phrase_log -= t_wh_fall * t_fall * qw * qw * expressiveness;
             }
         } else if meta.is_exclaim {
             let lead = (1.0 - (-t_rel / 0.12).exp()) * (1.0 - 0.65 * pos_frac);
             phrase_log += t_excl_lift * lead * expressiveness;
-            if pos_b > 0.75 {
-                let sf = (pos_b - 0.75) / 0.25;
+            let ex_from = 0.75f64.max(1.0 - fall_max_sec / voiced_dur).min(0.92);
+            if pos_b > ex_from {
+                let sf = (pos_b - ex_from) / (1.0 - ex_from).max(0.05);
                 phrase_log -= t_excl_fall * t_fall * sf * sf * expressiveness;
             }
-        } else if matches!(meta.punc, ',' | ';' | ':') {
-            // continuation: a gentle continuation rise at commas. (There was a dip before it:
-            // two readers keep the voice up until the last word before a comma - a semitone
-            // above their average where the dip put it one below.)
-            if meta.punc == ',' {
+        } else if matches!(meta.punc, ',' | ';' | ':' | '·') {
+            // continuation: a gentle continuation rise at commas (and a lighter one at minor
+            // phrase breaks inside long comma-less clauses).
+            if meta.punc == ',' || meta.punc == crate::plan::MINOR_BREAK {
+                let scale = if meta.punc == crate::plan::MINOR_BREAK { 0.55 } else { 1.0 };
                 let comma_dip = tune("comma_dip", 0.0);
                 if comma_dip != 0.0 && pos_b > 0.55 && pos_b <= 0.84 {
                     let dip = ((pos_b - 0.55) / 0.29 * PI).sin();
-                    phrase_log -= comma_dip * dip * expressiveness;
+                    phrase_log -= comma_dip * scale * dip * expressiveness;
                 }
                 if pos_b > 0.80 {
                     let cr = (pos_b - 0.80) / 0.20;
-                    phrase_log += tune("comma_rise", 0.065) * cr * cr * expressiveness;
+                    phrase_log += tune("comma_rise", 0.065) * scale * cr * cr * expressiveness;
                 }
             } else if pos_b > 0.72 {
                 let cr = (pos_b - 0.72) / 0.28;
                 phrase_log += t_comma * cr * cr * expressiveness;
             }
-        } else if pos_b > t_fall_from {
-            // statement: fall to the bottom of the speaker's range on the last syllable
-            let sf = (pos_b - t_fall_from) / (1.0 - t_fall_from);
-            let depth = if meta.is_last { 0.24 } else { 0.17 };
-            phrase_log -= depth * t_fall * sf.powf(1.5) * expressiveness;
+        } else {
+            let fall_from = t_fall_from.max(1.0 - fall_max_sec / voiced_dur).min(0.92);
+            if pos_b > fall_from {
+                // statement: fall to the bottom of the speaker's range on the last phrase
+                let sf = (pos_b - fall_from) / (1.0 - fall_from).max(0.05);
+                let depth = if meta.is_last { 0.24 } else { 0.17 };
+                phrase_log -= depth * t_fall * sf.powf(1.5) * expressiveness;
+            }
         }
 
         // Only the accents within reach of this frame are visited (a clause of thousands of
@@ -770,8 +843,9 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     }
 
     // Loudness declination: like pitch, vocal effort drifts down through a phrase (real
-    // speakers lose about 4 dB from the first vowel to the last).
-    let fade_db = tune("fade_db", 1.2);
+    // speakers lose about 3 dB from the first vowel to the last; the simulated folds already
+    // lose part of that through pitch-coupled lung pressure).
+    let fade_db = tune("fade_db", if cfg.folds { 1.2 } else { 2.6 });
     for i in 0..n {
         let g = 10f64.powf(-fade_db * phrase_pos[i] as f64 / 20.0);
         frames[i].av *= g;
@@ -783,9 +857,9 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     // exclamations (tools/style.py).
     let st = std::f64::consts::LN_2 / 12.0;
     let (reg_yn, reg_wh, reg_excl) = (
-        tune("reg_yn", if female { 0.90 } else { 1.00 }) * st,
+        tune("reg_yn", 0.70) * st,
         tune("reg_wh", 1.15) * st,
-        tune("reg_excl", 4.0) * st,
+        tune("reg_excl", 2.4) * st,
     );
     let register: Vec<f64> = (0..clause_spans.len())
         .map(|c| {
@@ -811,7 +885,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     // above it a fall starts to level out. Without it a final fall ran on down to 9
     // semitones under; real speakers end 3-4 under (tools/model_gaps.py).
     let floor_depth = tune("f0_floor_knee", 2.5) * st;
-    let floor_knee = floor_depth - tune("f0_floor", if female { 4.5 } else { 5.0 }) * st;
+    let floor_knee = floor_depth - tune("f0_floor", if female { 5.5 } else { 5.0 }) * st;
     let sent_center = tune("sent_center", 0.0);
     let short_scent = tune("short_scent", 1.0);
     let mut last_valid_f0 = base_f0;
@@ -871,10 +945,10 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     // by 1.3 (male) and 1.8 (female) points on 146 sentences.
     let sm_nasal = tune("sm_nasal", 0.8);
     let sm_av_on = tune("sm_av_on", if cfg.folds { 0.60 } else { 0.74 });
-    let sm_av_off = tune("sm_av_off", if female { 0.6 } else { 0.8 });
-    let abduct_lax = tune("abduct_lax", if female { 0.45 } else { 0.0 });
+    let sm_av_off = tune("sm_av_off", 0.52);
+    let abduct_lax = tune("abduct_lax", 0.45);
 
-    let xword_tr = tune("xword_tr", if female { 1.0 } else { 0.76 });
+    let xword_tr = tune("xword_tr", if female { 1.0 } else { 0.95 });
     shape_transitions(
         &mut frames,
         &timeline.segments,
@@ -944,9 +1018,9 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
         };
         c.avb = p.avb + (c.avb - p.avb) * 0.55;
         // Leaving a nasal into a vowel, the mouth opens right away while the velum closes
-        // slightly more gently so oral pressure does not pop into an epenthetic [d] or [g].
-        let a_nasal = if c.nasal < p.nasal { tune("sm_nasal_off", 0.72) } else { sm_nasal };
-        let a_seal = if c.oral_seal < p.oral_seal { tune("sm_seal_off", 0.85) } else { sm_nasal };
+        // promptly so nasality does not linger into the following vowel without popping.
+        let a_nasal = if c.nasal < p.nasal { tune("sm_nasal_off", 0.68) } else { sm_nasal };
+        let a_seal = if c.oral_seal < p.oral_seal { tune("sm_seal_off", 0.55) } else { sm_nasal };
         c.nasal = p.nasal + (c.nasal - p.nasal) * a_nasal;
         c.oral_seal = p.oral_seal + (c.oral_seal - p.oral_seal) * a_seal;
         c.rms = p.rms + (c.rms - p.rms) * 0.36;
