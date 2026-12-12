@@ -380,15 +380,18 @@ const told = straight.speak(joke);
 const laughed = amused.speak(joke);
 assert.deepEqual(laughed.words.map((x) => x.word), told.words.map((x) => x.word));
 assert.ok(laughed.duration > told.duration + 0.4, `${laughed.duration} vs ${told.duration}`);
-// (the median pitch of the voiced frames, from the acoustics that come with every utterance)
-const voicedMedianF0 = (speech) => {
+// Pitch of the voiced frames, from the acoustics that come with every utterance.
+const sortedVoicedF0 = (speech, start = 0, end = speech.duration) => {
   const n = speech.acousticFields.length;
   const [iF0, iV] = [speech.acousticFields.indexOf("f0"), speech.acousticFields.indexOf("voicing")];
   const f0 = [];
-  for (let k = 0; k * n < speech.acoustics.length; k++) {
+  for (let k = Math.round(start * speech.visemeRate); k < Math.round(end * speech.visemeRate); k++) {
     if (speech.acoustics[k * n + iV] > 0.4) f0.push(speech.acoustics[k * n + iF0]);
   }
-  f0.sort((a, b) => a - b);
+  return f0.sort((a, b) => a - b);
+};
+const voicedMedianF0 = (speech, start, end) => {
+  const f0 = sortedVoicedF0(speech, start, end);
   return f0[f0.length >> 1];
 };
 assert.ok(voicedMedianF0(laughed) > voicedMedianF0(told) * 1.03, `${voicedMedianF0(laughed)} vs ${voicedMedianF0(told)}`);
@@ -422,8 +425,12 @@ maleBase.free();
   const neuralPath = path.join(root, "overlays", "neural.ttsn");
   if (fs.existsSync(neuralPath)) {
     const neuralBytes = fs.readFileSync(neuralPath);
+    assert.equal(neuralBytes.readUInt32LE(4), 4);
+    assert.ok(neuralBytes.length < 10_000_000, "full overlay fits in 10 MB");
     assert.equal(ovVoice.loadOverlay(neuralBytes), "any");
     assert.equal(ovVoice.hasOverlay(), true);
+    assert.throws(() => ovVoice.loadOverlay(neuralBytes.subarray(0, -1)), /TTSN|overlay/);
+    assert.equal(ovVoice.hasOverlay(), true, "failed upload must leave the previous model usable");
     const nm = ovVoice.speak("Hello there! Isn't this much more natural?");
     assert.ok(nm.samples.length > 24000, `neural male duration too short: ${nm.duration}`);
     assert.ok(nm.samples.every((v) => Number.isFinite(v) && Math.abs(v) <= 1));
@@ -431,6 +438,17 @@ maleBase.free();
     ovVoice.configure({ gender: "female" });
     const nf = ovVoice.speak("Yes, it runs right on CPU.");
     assert.ok(nf.samples.length > 18000);
+    const questionSpan = (expressiveness) => {
+      ovVoice.configure({ expressiveness });
+      const notes = sortedVoicedF0(ovVoice.speak("Did you find it?"));
+      const quantile = q => notes[Math.floor(notes.length * q)];
+      return 12 * Math.log2(quantile(0.95) / quantile(0.05));
+    };
+    const defaultExpression = ovVoice.settings.expressiveness;
+    assert.ok(questionSpan(0) < 0.01);
+    const softSpan = questionSpan(0.8);
+    const defaultSpan = questionSpan(defaultExpression);
+    assert.ok(defaultSpan > 3.5 && defaultSpan > softSpan && softSpan > 0);
     // Neural laughter & vocal sound effects
     const nlaugh = ovVoice.sound("laugh", { intensity: 0.7, length: 1.0 });
     assert.ok(nlaugh.samples.length > 10000 && nlaugh.samples.every((v) => Number.isFinite(v) && Math.abs(v) <= 1));
@@ -440,6 +458,57 @@ maleBase.free();
     assert.ok(ncough.samples.length > 6000);
     const ns = ovVoice.speakScript("[male] Hello there. [laugh] [female, laughing] Hi back! [/laughing] [sigh]");
     assert.ok(ns.samples.length > 48000);
+
+    const sentence = "Please wait, I think I left something behind.";
+    const gap = (sp) => sp.words[2].start - sp.words[1].end;
+    ovVoice.configure({ pauses: 1, variation: 0.5, seed: 0 });
+    const normal = ovVoice.speak(sentence);
+    assert.ok(gap(normal) > 0.05 && gap(normal) < 0.22);
+    assert.equal(normal.visemes.length / normal.visemeFields.length * 120, normal.samples.length);
+    assert.deepEqual(ovVoice.speak(sentence).samples, normal.samples, "repeatable default take");
+    const thinking = ovVoice.speak("Please wait... I think I left something behind.");
+    assert.deepEqual(ovVoice.speak("Please wait… I think I left something behind.").samples, thinking.samples);
+    assert.ok(gap(thinking) > gap(normal) + 0.12, "hesitation is longer than a comma");
+    assert.equal(thinking.samples.length, thinking.visemes.length / thinking.visemeFields.length * 120);
+    const confirmation = ovVoice.speak("You brought the tickets, didn't you?");
+    assert.ok(confirmation.words[4].start - confirmation.words[3].end < 0.13);
+    const repeat = "We can do it. We can do it. We can do it.";
+    const take = ovVoice.speak(repeat);
+    const registers = [0, 4, 8].map(i => voicedMedianF0(take, take.words[i].start, take.words[i + 3].end));
+    assert.ok(Math.max(...registers) - Math.min(...registers) > 1, "vary the pitch between repeated sentences");
+    assert.deepEqual(take.samples, ovVoice.speak(repeat).samples);
+    const line = "The sun had already gone down by the time they reached the river. Nobody said a word.";
+    const spoken = ovVoice.speak(line);
+    ovVoice.configure({ breaths: 0 });
+    const quiet = ovVoice.speak(line);
+    assert.equal(spoken.samples.length, spoken.visemes.length / spoken.visemeFields.length * 120);
+    assert.deepEqual(quiet.words, spoken.words);
+    assert.equal(quiet.samples.length, spoken.samples.length);
+    assert.notDeepEqual(quiet.samples, spoken.samples);
+    ovVoice.configure({ breaths: 0.25, brightness: -3, room: 0 });
+    const dry = ovVoice.speak(sentence);
+    assert.deepEqual(dry.words, normal.words);
+    assert.notDeepEqual(dry.samples, normal.samples);
+    ovVoice.configure({ brightness: 0, room: 0.52 });
+    ovVoice.configure({ pauses: 0.3 });
+    assert.ok(gap(ovVoice.speak(sentence)) < gap(normal));
+    ovVoice.configure({ pauses: 2 });
+    assert.ok(gap(ovVoice.speak(sentence)) > gap(normal));
+    ovVoice.configure({ pauses: 1, variation: 0 });
+    const regular = ovVoice.speak(sentence);
+    assert.notDeepEqual(regular.samples, normal.samples, "variation works with seed zero");
+    ovVoice.configure({ seed: 12 });
+    assert.deepEqual(ovVoice.speak(sentence).samples, regular.samples);
+
+    // The speech-only export ends at the bank offset with a zero count.
+    const bank = neuralBytes.readUInt32LE(84);
+    assert.equal(neuralBytes.readUInt32LE(bank), 141);
+    const speechOnly = Buffer.from(neuralBytes.subarray(0, bank + 4));
+    assert.ok(speechOnly.length < 9.1 * 1024 * 1024, "speech-only overlay fits in 9.1 MiB");
+    speechOnly.writeUInt32LE(0, bank);
+    assert.equal(ovVoice.loadOverlay(speechOnly), "any");
+    assert.deepEqual(ovVoice.speak(sentence).samples, regular.samples, "same speech without the bank");
+    assert.ok(ovVoice.sound("laugh").samples.length > 10000, "DSP sound fallback");
     ovVoice.clearOverlay();
     assert.equal(ovVoice.hasOverlay(), false);
   }

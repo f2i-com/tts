@@ -157,6 +157,21 @@ tmrw T AX M AA1 R OW2
 cuz K AH1 Z
 'cause K AX Z
 'em AX M
+# The apostrophe matters here. Bare goin, bein and lovin have surname readings.
+goin' G OW1 IH N
+doin' D UW1 IH N
+bein' B IY1 IH N
+seein' S IY1 IH N
+sayin' S EY1 IH N
+tryin' T R AY1 IH N
+singin' S IH1 NG IH N
+makin' M EY1 K IH N
+lovin' L AH1 V IH N
+learnin' L ER1 N IH N
+readin' R IY1 D IH N
+askin' AE1 S K IH N
+nothin' N AH1 TH IH N
+talkin' T AO1 K IH N
 y'know Y AX N OW1
 c'mon K AX M AA1 N
 d'you D Y AX

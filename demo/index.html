@@ -16,7 +16,7 @@
         <svg class="mark" viewBox="0 0 44 20" aria-hidden="true"><path d="M1 17c4 0 5-14 10-14s4 14 8 14 5-14 10-14 4 14 8 14 3-5 6-5" /></svg>
         TTS
       </h1>
-      <p class="tagline"><span>Speech and singing computed from a physical model of the vocal tract.</span> <span>No recordings, no neural network, no server.</span></p>
+      <p class="tagline"><span>Speech and singing with a physical vocal tract and optional neural voices.</span> <span>Runs locally on your CPU.</span></p>
     </div>
     <div class="topbar-right">
       <span class="perf" id="perfBadge" title="Output format and how fast the last utterance rendered">24 kHz mono</span>
@@ -158,12 +158,12 @@
             <button id="download" disabled title="Save as a 24 kHz 16-bit mono WAV file">Download WAV</button>
           </div>
           <div class="transport-checks">
-            <label class="num-field" title="Choose pure physical vocal-tract DSP, ultra-light 185 KB Bark polish, or the 13 MB pure-Rust CPU neural voice + vocal SFX model">
+            <label class="num-field" title="Choose physical vocal-tract DSP, 185 KB Bark polish, or both neural voices with sound effects on CPU">
               <span>Overlay</span>
               <select id="overlaySelect" aria-label="Voice overlay mode">
                 <option value="none">Vocal tract (DSP)</option>
                 <option value="bark">Bark polish (185 KB)</option>
-                <option value="neural">Neural voice + SFX (13 MB CPU)</option>
+                <option value="neural">Neural voice + SFX (9.5 MiB CPU)</option>
               </select>
             </label>
             <label class="check" title="Repeat until stopped"><input type="checkbox" id="loopCheck"><span>Loop</span></label>

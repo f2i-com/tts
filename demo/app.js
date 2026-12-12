@@ -36,7 +36,7 @@ const PROMPTS_SCRIPT = [
   ],
   [
     "Two speakers",
-    `[female, cheerful, speed=1.06] Hey! Have you heard how natural this vocal tract sounds now?\n[male, calm, speed=0.96] I just listened — no neural networks or audio samples at all?\n[bright, excited, speed=1.15] Zero! Every consonant, breath, and pitch rise is pure physics in WebAssembly.\n[pause=240ms]\n[deep, serious, speed=0.92] Wait... [whisper, softer] can an AI change my voice and speed mid-sentence too?\n[female, happy] It just did!`,
+    `[female, cheerful, speed=1.06] Hey, what's in the bag?\n[male, calm, speed=0.96] Close your eyes.\n[pause=240ms]\n[female, excited] Oh, you remembered!\n[male, happy] Of course I did. Happy birthday!`,
   ],
   [
     "Pace and emotion",
@@ -164,7 +164,6 @@ const PRESET_META = {
   male: ["110 Hz", "17.0 cm"],
   deep: ["86 Hz", "18.8 cm"],
   husky: ["106 Hz", "raspy"],
-  female: ["208 Hz", "14.2 cm"],
   bright: ["222 Hz", "lively"],
   whisper: ["no voicing"],
   crisp: ["118 Hz", "firm"],
@@ -757,7 +756,8 @@ function buildVoiceCards() {
     card.type = "button";
     card.className = "voice-card";
     card.dataset.cardId = p.id;
-    card.innerHTML = voiceCardHtml(p.label, PRESET_META[p.id] || [`${Math.round(p.pitchHz)} Hz`], p.id === "whisper" ? 0 : p.pitchHz);
+    const notes = PRESET_META[p.id] || [`${p.pitchHz} Hz`, `${p.tractLengthCm} cm`];
+    card.innerHTML = voiceCardHtml(p.label, notes, p.id === "whisper" ? 0 : p.pitchHz);
     card.onclick = () => selectBuiltinPreset(p.id);
     builtinHost.append(card);
   }
@@ -3302,16 +3302,17 @@ async function main() {
         }
         $("status").textContent = "Bark polish overlay ready (185 KB INT8 spectral polish).";
       } else if (mode === "neural") {
-        $("status").textContent = "Loading client-CPU neural voice + SFX model (13.0 MB)…";
-        if (!overlayCache.neural) {
-          const res = await fetch("../overlays/neural.ttsn");
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          overlayCache.neural = new Uint8Array(await res.arrayBuffer());
-        }
+        $("status").textContent = "Loading neural voices and sound effects…";
+        // Let the browser cache this asset. Keeping another copy in JS
+        // would cost as much as the entire download while the voice runs.
+        const res = await fetch("../overlays/neural.ttsn");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const model = await res.arrayBuffer();
         const tLoad = performance.now();
-        voice.loadOverlay(overlayCache.neural);
+        voice.loadOverlay(model);
         const loadMs = (performance.now() - tLoad).toFixed(0);
-        $("status").textContent = `Neural voice + 47 vocal SFX ready in ${loadMs} ms (13.0 MB pure-Rust CPU WASM — male & female).`;
+        const size = (model.byteLength / 1048576).toFixed(2);
+        $("status").textContent = `Both neural voices and sound effects are ready. Loaded ${size} MiB in ${loadMs} ms on CPU.`;
       }
       if (lastSpeech || $("autoSpeakCheck").checked) speak(0);
     } catch (err) {

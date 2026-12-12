@@ -33,6 +33,7 @@ jobs:
         run: |
           cargo test --release
           npm run build
+          python3 tools/pack_neural.py --speech-only overlays/neural.ttsn pkg/neural-speech.ttsn
           node tests/smoke.mjs
           (cd dist && zip -r ../tts-demo-site.zip .)
 
@@ -42,7 +43,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts tts-demo-site.zip"
+          ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts pkg/neural-speech.ttsn tts-demo-site.zip"
           for f in overlays/neural.ttsn overlays/male.ttso overlays/female.ttso; do
             if [ -f "$f" ]; then ASSETS="$ASSETS $f"; fi
           done

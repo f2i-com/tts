@@ -41,6 +41,14 @@ pub struct Clause {
     pub is_exclaim: bool,
 }
 
+impl Clause {
+    /// The following phrase belongs to the same sentence, including when
+    /// the planner inserted a light break in a long unpunctuated sentence.
+    pub fn is_continuation(&self) -> bool {
+        is_continuation_mark(self.punc)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub normalized: String,
@@ -81,7 +89,7 @@ impl Plan {
 /// as those of "the" and "of" - 0.71 of a content word's - and none of them is normally
 /// accented: "*he* would *have* gone" with a pitch movement on every word is what a machine
 /// reading a word list sounds like. (Negatives - "not", "don't", "can't" - are not weak.)
-const FUNCTION_WORDS: [&str; 91] = [
+const FUNCTION_WORDS: [&str; 101] = [
     "a", "an", "the", "to", "of", "in", "on", "at", "for", "by", "with", "and", "or", "but", "if",
     "as", "is", "am", "are", "was", "were", "be", "it", "its", "my", "your", "his", "her", "our",
     "their", "that", "from", "than", "them", "can",
@@ -94,6 +102,8 @@ const FUNCTION_WORDS: [&str; 91] = [
     "i'm", "i'll", "i've", "i'd", "you're", "you'll", "you've", "you'd", "he's", "he'll", "he'd",
     "she's", "she'll", "she'd", "we're", "we'll", "we've", "we'd", "they're", "they'll",
     "they've", "they'd", "it's", "it'll", "that's", "there's", "who's", "what's", "here's",
+    "it'd", "that'd", "that'll", "there'd", "there'll",
+    "could've", "should've", "would've", "might've", "must've",
 ];
 
 /// Words said in full but without a pitch accent of their own ([`Weight::Light`]): the longer
@@ -126,6 +136,11 @@ fn word_weight(w: &str, wi: usize, count: usize, next: Option<&str>, is_question
         // accent to the last word that means something.
         return if has_earlier_content && PRONOUNS.contains(&w) && w != "one" { Weight::Light } else { Weight::Content };
     }
+    // A contracted question word can carry the same accent as "what is" or
+    // "who is". Keep the weak form when it introduces a subordinate clause.
+    if is_question && wi < 2 && is_wh_word(w) {
+        return Weight::Content;
+    }
     if FUNCTION_WORDS.contains(&w) {
         return Weight::Weak;
     }
@@ -134,7 +149,7 @@ fn word_weight(w: &str, wi: usize, count: usize, next: Option<&str>, is_question
     }
     // "who", "what", "when" ... open a question with an accent ("*Where* did you go?"), and
     // join clauses without one ("the day when it rained").
-    if is_wh_word(w) && !(is_question && wi < 2) {
+    if is_wh_word(w) {
         return Weight::Light;
     }
     if w == "there" && next.is_some_and(|n| BE_AND_MODALS.contains(&n)) {
@@ -180,7 +195,11 @@ fn is_wh_word(w: &str) -> bool {
 }
 
 fn is_punct(c: char) -> bool {
-    matches!(c, '.' | '!' | '?' | ',' | ';' | ':')
+    matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '…')
+}
+
+pub(crate) fn is_continuation_mark(c: char) -> bool {
+    matches!(c, ',' | ';' | ':' | '…' | MINOR_BREAK)
 }
 
 fn is_tok_char(c: char) -> bool {
@@ -318,12 +337,46 @@ const ATE_PAIRS: [&str; 16] = [
     "delegate", "deliberate", "elaborate", "approximate", "appropriate", "articulate", "coordinate", "aggregate",
 ];
 
-/// Words whose pronunciation depends on their role in the sentence, decided from the words
-/// next to them. `None` keeps the lexicon's reading (when the context says nothing).
-fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) -> Option<Vec<Phone>> {
-    let prev = prev.unwrap_or("");
-    let next = next.unwrap_or("");
-    let verb_cue = VERB_CUES.contains(&prev);
+/// "Have you ever read it?" and "Did she just read it?" need the auxiliary
+/// before the subject. Keep the search local to the verb group.
+fn past_read(before: &[PlanWord], after: &[(String, Vec<Phone>)]) -> bool {
+    let mut back = before.iter().rev().take(4).map(|w| w.text.as_str());
+    let prev = back.next().unwrap_or("");
+    let mut cue = prev;
+    while matches!(cue, "ever" | "never" | "already" | "just" | "really" | "recently" | "also" | "not") {
+        cue = back.next().unwrap_or("");
+    }
+    if matches!(cue, "i" | "you" | "we" | "they" | "he" | "she" | "it" | "anyone" | "anybody" | "everyone") {
+        cue = back.next().unwrap_or("");
+    }
+    match cue {
+        "do" | "does" | "did" => false,
+        _ if VERB_CUES.contains(&cue) => false,
+        "have" | "has" | "had" | "having" | "haven't" | "hasn't" | "hadn't" | "he's" | "she's" | "it's" | "who's"
+        | "was" | "were" | "been" | "being" | "is" | "are" | "be" => true,
+        _ if cue.ends_with("'ve") => true,
+        _ if matches!(prev, "i" | "you" | "we" | "they") => {
+            // "I read it last night", but leave "I read the last page" alone.
+            let mut next = after.iter().map(|(word, _)| word.as_str());
+            let mut time = next.next();
+            if matches!(time, Some("it" | "this" | "that" | "them")) {
+                time = next.next();
+            }
+            cue == "yesterday" || time == Some("yesterday")
+                || (time == Some("last") && matches!(next.next(), Some("night" | "week" | "month" | "year")))
+        }
+        _ => matches!(prev, "already" | "just" | "he" | "she" | "it" | "widely" | "well"),
+    }
+}
+
+/// Words whose pronunciation depends on their role in the sentence.
+/// `None` keeps the lexicon's reading when the context says nothing.
+fn heteronym(word: &str, before: &[PlanWord], after: &[(String, Vec<Phone>)], lex: &Lexicon) -> Option<Vec<Phone>> {
+    let prev = before.last().map_or("", |w| w.text.as_str());
+    let next = after.first().map_or("", |(w, _)| w.as_str());
+    let prior = before.iter().rev().nth(1).map_or("", |w| w.text.as_str());
+    let verb_cue = VERB_CUES.contains(&prev)
+        || (matches!(prev, "he" | "she" | "it") && (VERB_CUES.contains(&prior) || matches!(prior, "does" | "did")));
     let noun_cue = NOUN_CUES.contains(&prev);
     let say = |text: &str| crate::phone::parse_phones(text);
     if let Some(&(_, verb, noun)) = STRESS_PAIRS.iter().find(|p| p.0 == word) {
@@ -348,14 +401,11 @@ fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) 
         return Some(phones);
     }
     match word {
-        // "have read", "was read", "he read" (he reads otherwise)
-        "read" => matches!(
-            prev,
-            "have" | "has" | "had" | "having" | "haven't" | "hasn't" | "hadn't" | "i've" | "you've" | "we've" | "they've"
-                | "was" | "were" | "been" | "being" | "is" | "are" | "be" | "already" | "just" | "he" | "she" | "it" | "widely" | "well"
-        )
-        .then(|| say("R EH1 D"))
-        .flatten(),
+        "read" if past_read(before, after) => say("R EH1 D"),
+        // Devoicing before /t/ in "I have to", "she has to", "supposed to".
+        "have" if next == "to" => say("HH AE1 F"),
+        "has" if next == "to" => say("HH AE1 S"),
+        "supposed" if next == "to" => say("S AX0 P OW1 S"),
         // "used to go" - but "is used to cut"
         "used" if next == "to" && !matches!(prev, "is" | "are" | "was" | "were" | "be" | "been" | "being" | "it's") => say("Y UW1 S T"),
         "use" if noun_cue || matches!(prev, "make" | "makes" | "made" | "making") => say("Y UW1 S"),
@@ -384,6 +434,9 @@ fn heteronym(word: &str, prev: Option<&str>, next: Option<&str>, lex: &Lexicon) 
             say("R EH1 Z AX M EY2")
         }
         "live" if noun_cue
+            || matches!(prev, "am" | "is" | "are" | "was" | "were" | "be" | "we're" | "you're" | "they're" | "i'm" | "it's" | "he's" | "she's")
+            || (matches!(prior, "am" | "is" | "are" | "was" | "were") && matches!(prev, "i" | "you" | "we" | "they" | "it" | "this" | "that"))
+            || (matches!(prev, "go" | "goes" | "went" | "going") && matches!(next, "" | "now" | "at" | "today" | "tomorrow" | "yesterday"))
             || matches!(next, "music" | "show" | "shows" | "performance" | "broadcast" | "stream" | "audience" | "coverage" | "event" | "events" | "concert" | "television" | "wire" | "demo" | "band" | "feed" | "video" | "album") =>
         {
             say("L AY1 V")
@@ -510,7 +563,9 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
                 if body.is_empty() && punc.is_none() {
                     continue; // leading punctuation
                 }
-                if punc.is_none() {
+                // In "Really...?" and "You did!?" the question mark
+                // carries the intonation, regardless of character order.
+                if punc.is_none() || c == '?' || (c == '!' && punc != Some('?')) {
                     punc = Some(c);
                 }
             } else {
@@ -544,12 +599,13 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
         // Wh-questions ("Where did you go?", "At what time?") and choice questions ("tea or coffee?")
         // fall at the end; yes/no questions, negative questions ("Isn't that interesting?"), tag
         // questions (", isn't it?") and short echo questions ("Really?") rise.
+        let follows_comma = clauses.last().is_some_and(|c: &Clause| c.punc == ',');
         let is_yes_no = punc == '?'
             && !expanded.iter().take(3).any(|(w, _)| is_wh_word(w))
             && !expanded
                 .iter()
                 .enumerate()
-                .any(|(i, (w, _))| i > 0 && i + 1 < expanded.len() && w == "or");
+                .any(|(i, (w, _))| (i > 0 || follows_comma) && i + 1 < expanded.len() && w == "or");
         let count = expanded.len();
         let mut words = Vec::with_capacity(count);
 
@@ -560,18 +616,18 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
                 continue;
             }
 
+            let prev = (wi > 0).then(|| expanded[wi - 1].0.as_str());
+            let next_word = (wi + 1 < count).then(|| expanded[wi + 1].0.as_str());
             // "to record" / "the record", "have read", "used to"
             if !lex.is_user_word(w) {
-                let prev = (wi > 0).then(|| expanded[wi - 1].0.as_str());
-                let next = (wi + 1 < count).then(|| expanded[wi + 1].0.as_str());
-                if let Some(p) = heteronym(w, prev, next, lex) {
+                if let Some(p) = heteronym(w, &words, &expanded[wi + 1..], lex) {
                     phones = p;
                 }
             }
 
             // Connected-speech weak forms for function words that are not clause-final.
-            let next_word = (wi + 1 < count).then(|| expanded[wi + 1].0.as_str());
-            let is_non_final = next_word.is_some();
+            // "You can open a can of soup": only the auxiliary reduces to /kən/.
+            let is_container = w == "can" && matches!(prev, Some("a" | "the" | "another"));
             // Clause-final or coordinated "a" ("Plan A.", "Option A, B, or C.", "Plan A or Plan B")
             // is the letter A (/eɪ/), not the weak indefinite article /ə/.
             let is_letter_a = w == "a"
@@ -579,7 +635,7 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
                 && (next_word.is_none() || matches!(next_word, Some("and" | "or")));
             if is_letter_a {
                 phones = vec![Phone::new(Ph::EY, 1)];
-            } else if is_non_final {
+            } else if next_word.is_some() && !is_container {
                 let next_starts_vowel = expanded[wi + 1].1.first().is_some_and(|p| p.ph.is_vowel());
                 if !lex.is_user_word(w) {
                     if let Some(weak) = weak_form(w, next_starts_vowel, wi == 0) {
@@ -589,7 +645,7 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
             }
 
             let has_earlier_content = words.iter().any(|x: &PlanWord| x.weight == Weight::Content);
-            let weight = if is_letter_a {
+            let weight = if is_letter_a || is_container {
                 Weight::Content
             } else {
                 word_weight(w, wi, count, next_word, punc == '?', has_earlier_content)
@@ -681,6 +737,43 @@ mod tests {
     }
 
     #[test]
+    fn verb_groups_and_broadcasts() {
+        for text in [
+            "Have you read it?", "Have they ever read it?", "Has anyone read this?",
+            "I read it yesterday.", "We read this last night.", "She has never read it.",
+        ] {
+            assert!(arpabet(text).contains("R EH1 D"), "{text}");
+        }
+        for text in [
+            "Can she read?", "Did he read it yesterday?", "Did she just read it?",
+            "I'll just read it.", "I read the last page first.",
+        ] {
+            assert!(arpabet(text).contains("R IY1 D"), "{text}");
+        }
+        for text in ["We're live!", "Is it live?", "Are we live?", "They go live tomorrow."] {
+            assert!(arpabet(text).contains("L AY1 V"), "{text}");
+        }
+        assert!(arpabet("Do you live here?").contains("L IH1 V"));
+        assert!(arpabet("Go live your life.").contains("L IH1 V"));
+        assert!(arpabet("Can she wind it up?").contains("W AY1 N D"));
+        let mut lex = Lexicon::new();
+        lex.add_word("live", "L IH1 V").unwrap();
+        assert!(build_plan("We're live!", &lex).arpabet().ends_with("L IH1 V"));
+    }
+
+    #[test]
+    fn conversational_auxiliaries() {
+        assert!(arpabet("I have to go.").contains("HH AE0 F | T AX0"));
+        assert!(arpabet("She has to go.").contains("HH AE0 S | T AX0"));
+        assert!(arpabet("You're supposed to know.").contains("S AX0 P OW1 S | T AX0"));
+        assert!(arpabet("I have time.").contains("HH AE0 V"));
+        assert!(arpabet("She has time.").contains("HH AE0 Z"));
+        assert!(arpabet("I could've done it.").contains("K UH0 D AX0 V"));
+        assert!(arpabet("I could've.").ends_with("K UH1 D AX0 V"));
+        assert!(arpabet("That'll do.").starts_with("DH AE0 T AX0 L"));
+    }
+
+    #[test]
     fn casual_words_and_drawn_out_spellings() {
         // greetings and talk that the dictionary lacks
         assert_eq!(arpabet("hiya"), "HH AY1 Y AX0");
@@ -714,6 +807,18 @@ mod tests {
         assert!(build_plan("Really?", &lex).clauses[0].is_yes_no_question);
         assert!(!build_plan("At what time does it start?", &lex).clauses[0].is_yes_no_question);
         assert!(!build_plan("Do you want tea or coffee?", &lex).clauses[0].is_yes_no_question);
+        for text in ["Would you prefer tea, juice, or coffee?", "Will you walk, or should I call a cab?"] {
+            let plan = build_plan(text, &lex);
+            let end = plan.clauses.last().unwrap();
+            assert!(end.is_question && !end.is_yes_no_question, "{text}");
+        }
+        for text in ["You did!?", "Really...?", "You did?!", "You came, didn't you?"] {
+            let plan = build_plan(text, &lex);
+            assert!(plan.clauses.last().unwrap().is_yes_no_question, "{text}");
+        }
+        let pause = build_plan("Wait... I remember.", &lex);
+        assert_eq!(pause.clauses[0].punc, '…');
+        assert!(pause.clauses[0].is_continuation());
         assert!(build_plan("...", &lex).is_empty());
 
         // Long comma-less clauses split at a natural syntactic boundary; shorter ones stay whole.
@@ -780,6 +885,27 @@ mod tests {
         assert_eq!(arpabet("it'll"), "IH1 T AX0 L");
         assert_eq!(arpabet("the dog's"), "DH AX0 | D AO1 G Z");
         assert_eq!(arpabet("voice's"), "V OY1 S IH0 Z");
+    }
+
+    #[test]
+    fn conversations_preserve_stress_and_contracted_readings() {
+        let mut lex = Lexicon::new();
+        for text in ["He's read it.", "She's read to each night.", "Could've read it.", "Who’s read this?"] {
+            assert!(build_plan(text, &lex).arpabet().contains("R EH1 D"), "{text}");
+        }
+        assert!(arpabet("I'd read it tomorrow.").contains("R IY1 D"));
+        assert_eq!(
+            arpabet("You can open a can of soup."),
+            "Y UW0 | K AX0 N | OW1 P AX0 N | AX0 | K AE1 N | AX0 V | S UW1 P"
+        );
+        assert!(arpabet("What's goin’ on?").starts_with("W AH1 T S | G OW1 IH0 N"));
+        assert!(arpabet("How are you doin'?").ends_with("D UW1 IH0 N"));
+        assert!(arpabet("Who's singin'?").starts_with("HH UW1 Z | S IH1 NG IH0 N"));
+        assert!(arpabet("I know who's here.").contains("HH UW0 Z"));
+        lex.add_word("read", "R IY1 D").unwrap();
+        lex.add_word("goin'", "G OY1 N").unwrap();
+        assert!(build_plan("He's read it.", &lex).arpabet().contains("R IY1 D"));
+        assert_eq!(build_plan("Goin'", &lex).arpabet(), "G OY1 N");
     }
 
     #[test]

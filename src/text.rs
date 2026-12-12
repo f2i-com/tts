@@ -1,6 +1,6 @@
 //! English text normalization: numbers, ordinals, years, decimals, currency,
 //! symbols, common abbreviations and initialisms are rewritten as plain words.
-//! Punctuation that marks a pause (. , ; : ! ?) is preserved for the prosody stage.
+//! Punctuation that marks a pause (. , ; : ! ? …) is preserved for the prosody stage.
 
 use crate::lexicon::{Lexicon, LETTER_WORDS};
 
@@ -1280,12 +1280,20 @@ pub fn normalize(raw: &str, lex: &Lexicon) -> String {
                     continue;
                 }
             }
-            // Dashes, ellipses and brackets read as a short pause.
-            '\u{2014}' | '\u{2013}' | '\u{2026}' | '(' | ')' | '[' | ']' => out.push_str(", "),
+            // Keep a hesitation distinct from both a comma and a full stop.
+            // The two spellings should also seed the same reading.
+            '.' if chars[i..].starts_with(&['.', '.', '.']) => {
+                while chars.get(i + 1) == Some(&'.') {
+                    i += 1;
+                }
+                out.push('…');
+            }
+            // Dashes and brackets read as a short pause.
+            '\u{2014}' | '\u{2013}' | '(' | ')' | '[' | ']' => out.push_str(", "),
             // A line break ends the sentence unless punctuation already did.
             '\n' => {
                 let last = out.trim_end().chars().last();
-                if matches!(last, Some('.' | '!' | '?' | ',' | ';' | ':') | None) {
+                if matches!(last, Some('.' | '!' | '?' | ',' | ';' | ':' | '…') | None) {
                     out.push(' ');
                 } else {
                     out.push_str(". ");
@@ -1410,6 +1418,8 @@ mod tests {
         assert_eq!(norm("RUN NOW"), "RUN NOW");
         assert_eq!(norm("a naïve café"), "a naive cafe");
         assert_eq!(norm("wait — what (really)"), "wait ,  what , really, ");
+        assert_eq!(norm("Well... maybe"), norm("Well… maybe"));
+        assert_eq!(norm("It cost $2.50... really?"), "It cost two dollars and fifty cents… really?");
         assert_eq!(norm("Title\nBody text."), "Title. Body text.");
         assert_eq!(norm("version 1.2.3"), "version one point two point three");
     }

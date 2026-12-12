@@ -1,4 +1,4 @@
-//! Pure-Rust, zero-dependency neural voice overlay runtime (`TTSN` binary format v2).
+//! Pure-Rust, zero-dependency neural voice overlay runtime (`TTSN` versions 1–4).
 //!
 //! Combines a compact multi-speaker `FastPitch-ConvNeXt` phoneme-to-Mel acoustic model
 //! (with smooth intra-phone pitch/energy glides and 4-layer PostNet), a quantized
@@ -11,15 +11,21 @@
 use crate::config::{Gender, VoiceConfig};
 use crate::frames::{Frame, FRAME_MS};
 use crate::phone::Ph;
-use crate::plan::{Clause, Plan, Weight};
+use crate::plan::Plan;
 use crate::render::SAMPLES_PER_FRAME;
 use crate::tables;
 use crate::vocal::{self, VocalSound};
 use crate::{word_timings, Speech};
 use std::f32::consts::PI;
 
+pub(crate) mod delivery;
+mod packed;
+mod prosody;
+#[cfg(feature = "dev-hooks")]
+mod training;
+
 const MAGIC: &[u8; 4] = b"TTSN";
-const VERSION: u32 = 2;
+const VERSION: u32 = 4;
 const HOP: usize = 256;
 const N_FFT: usize = 1024;
 const N_BINS: usize = N_FFT / 2 + 1; // 513
@@ -29,11 +35,12 @@ const N_BINS: usize = N_FFT / 2 + 1; // 513
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    version: u32,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self { data, pos: 0, version: 0 }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -78,9 +85,23 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn vec_i8(&mut self, n: usize) -> Result<Vec<i8>, String> {
-        let b = self.take(n)?;
-        Ok(b.iter().map(|&v| v as i8).collect())
+    fn floats(&mut self, n: usize) -> Result<Vec<f32>, String> {
+        if self.version < 3 {
+            return self.vec_f32(n);
+        }
+        Ok(self
+            .take(n * 2)?
+            .chunks_exact(2)
+            .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect())
+    }
+
+    fn codes(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        if self.version >= 3 {
+            self.decode(n, 256)
+        } else {
+            Ok(self.take(n)?.to_vec())
+        }
     }
 
     fn read_1d(&mut self, expected: usize) -> Result<Vec<f32>, String> {
@@ -88,9 +109,9 @@ impl<'a> Reader<'a> {
         let rows = self.u32()? as usize;
         let cols = self.u32()? as usize;
         if tag != 0 || rows != 1 || cols != expected {
-            return Err(format!("expected f32[1,{expected}], got tag={tag} [{rows},{cols}]"));
+            return Err(format!("expected float[1,{expected}], got tag={tag} [{rows},{cols}]"));
         }
-        self.vec_f32(expected)
+        self.floats(expected)
     }
 
     fn read_mat(&mut self, exp_rows: usize, exp_cols: usize) -> Result<WeightMat, String> {
@@ -104,11 +125,11 @@ impl<'a> Reader<'a> {
             0 => Ok(WeightMat::F32 {
                 rows,
                 cols,
-                data: self.vec_f32(rows * cols)?,
+                data: self.floats(rows * cols)?,
             }),
             1 => {
                 let scales = self.vec_f32(rows)?;
-                let data = self.vec_i8(rows * cols)?;
+                let data = self.codes(rows * cols)?;
                 Ok(WeightMat::Int8 { rows, cols, scales, data })
             }
             2 => {
@@ -117,8 +138,15 @@ impl<'a> Reader<'a> {
                 }
                 let groups_per_row = cols / 32;
                 let n_groups = rows * groups_per_row;
-                let scales = self.vec_u16(n_groups)?;
-                let data = self.take(n_groups * 16)?.to_vec();
+                let scales = if self.version >= 3 {
+                    GroupScales::Indexed {
+                        table: self.floats(256)?,
+                        indices: self.scale_indices(n_groups)?,
+                    }
+                } else {
+                    GroupScales::Half(self.vec_u16(n_groups)?)
+                };
+                let data = self.codes(n_groups * 16)?;
                 Ok(WeightMat::Int4G32 {
                     rows,
                     cols,
@@ -159,6 +187,11 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f_bits)
 }
 
+enum GroupScales {
+    Half(Vec<u16>),
+    Indexed { table: Vec<f32>, indices: Vec<u8> },
+}
+
 enum WeightMat {
     F32 {
         rows: usize,
@@ -169,13 +202,13 @@ enum WeightMat {
         rows: usize,
         cols: usize,
         scales: Vec<f32>,
-        data: Vec<i8>,
+        data: Vec<u8>,
     },
     Int4G32 {
         rows: usize,
         cols: usize,
         groups_per_row: usize,
-        scales: Vec<u16>,
+        scales: GroupScales,
         data: Vec<u8>,
     },
 }
@@ -206,7 +239,7 @@ impl WeightMat {
                 let s = scales[r];
                 let row = &data[r * *cols..(r + 1) * *cols];
                 for (d, &q) in dst[..*cols].iter_mut().zip(row.iter()) {
-                    *d = (q as f32) * s;
+                    *d = (q as i8 as f32) * s;
                 }
             }
             Self::Int4G32 {
@@ -217,7 +250,10 @@ impl WeightMat {
             } => {
                 let g0 = r * *groups_per_row;
                 for g in 0..*groups_per_row {
-                    let s = f16_to_f32(scales[g0 + g]);
+                    let s = match scales {
+                        GroupScales::Half(values) => f16_to_f32(values[g0 + g]),
+                        GroupScales::Indexed { table, indices } => table[indices[g0 + g] as usize],
+                    };
                     let bytes = &data[(g0 + g) * 16..(g0 + g + 1) * 16];
                     let out = &mut dst[g * 32..(g + 1) * 32];
                     for i in 0..16 {
@@ -240,124 +276,82 @@ impl WeightMat {
     }
 }
 
-// ---------------- SIMD128 / Unrolled Dot Products & Primitives ----------------
+// ---------------- SIMD dot products and batched pointwise / temporal convolution ----------------
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+// Use the same four-lane summation on the major SIMD targets, without requiring
+// aligned input or target-specific memory accesses.
+#[inline(always)]
+fn accumulate(sum: [f32; 4], a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    use core::arch::aarch64::{float32x4_t as V, vaddq_f32 as add, vmulq_f32 as mul};
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use core::arch::wasm32::{f32x4_add as add, f32x4_mul as mul, v128 as V};
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+    use core::arch::x86_64::{__m128 as V, _mm_add_ps as add, _mm_mul_ps as mul};
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "sse"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    // SAFETY: these 128-bit SIMD types and [f32; 4] accept all bit patterns.
+    // The target features above guarantee support for the selected instructions.
+    unsafe {
+        use std::mem::transmute;
+        let vector = |x| transmute::<[f32; 4], V>(x);
+        transmute::<V, [f32; 4]>(add(vector(sum), mul(vector(a), vector(b))))
+    }
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "sse"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    std::array::from_fn(|i| sum[i] + a[i] * b[i])
+}
+
 #[inline]
 fn dot1_f32(a: &[f32], b: &[f32]) -> f32 {
-    use core::arch::wasm32::*;
-    let n = a.len();
-    let chunks = n / 4;
-    let mut acc = f32x4_splat(0.0);
-    unsafe {
-        let pa = a.as_ptr();
-        let pb = b.as_ptr();
-        for i in 0..chunks {
-            let va = v128_load(pa.add(i * 4) as *const v128);
-            let vb = v128_load(pb.add(i * 4) as *const v128);
-            acc = f32x4_add(acc, f32x4_mul(va, vb));
-        }
+    debug_assert_eq!(a.len(), b.len());
+    let mut sum = [0.0f32; 4];
+    let (a, ta) = a.as_chunks::<4>();
+    let (b, tb) = b.as_chunks::<4>();
+    for (u, v) in a.iter().zip(b) {
+        sum = accumulate(sum, *u, *v);
     }
-    let mut s = f32x4_extract_lane::<0>(acc)
-        + f32x4_extract_lane::<1>(acc)
-        + f32x4_extract_lane::<2>(acc)
-        + f32x4_extract_lane::<3>(acc);
-    for i in (chunks * 4)..n {
-        s += a[i] * b[i];
+    let mut s = sum[0] + sum[1] + sum[2] + sum[3];
+    for (&u, &v) in ta.iter().zip(tb) {
+        s += u * v;
     }
     s
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+// Two output channels share four consecutive input frames. Eight independent
+// accumulators fit in SIMD registers, while weights stay in the row scratch.
+const TILE_ROWS: usize = 2;
+
 #[inline]
-fn dot4_f32(w: &[f32], x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32]) -> [f32; 4] {
-    use core::arch::wasm32::*;
-    let n = w.len();
-    let chunks = n / 4;
-    let mut a0 = f32x4_splat(0.0);
-    let mut a1 = f32x4_splat(0.0);
-    let mut a2 = f32x4_splat(0.0);
-    let mut a3 = f32x4_splat(0.0);
-    unsafe {
-        let pw = w.as_ptr();
-        let p0 = x0.as_ptr();
-        let p1 = x1.as_ptr();
-        let p2 = x2.as_ptr();
-        let p3 = x3.as_ptr();
-        for i in 0..chunks {
-            let off = i * 4;
-            let vw = v128_load(pw.add(off) as *const v128);
-            a0 = f32x4_add(a0, f32x4_mul(vw, v128_load(p0.add(off) as *const v128)));
-            a1 = f32x4_add(a1, f32x4_mul(vw, v128_load(p1.add(off) as *const v128)));
-            a2 = f32x4_add(a2, f32x4_mul(vw, v128_load(p2.add(off) as *const v128)));
-            a3 = f32x4_add(a3, f32x4_mul(vw, v128_load(p3.add(off) as *const v128)));
+fn dot_tile(w: &[f32], x: &[f32], c: usize, stride: usize) -> [[f32; 4]; TILE_ROWS] {
+    let mut acc = [[[0.0f32; 4]; 4]; TILE_ROWS];
+    let input: [&[[f32; 4]]; 4] = std::array::from_fn(|i| x[i * c..(i + 1) * c].as_chunks::<4>().0);
+    let rows: [&[[f32; 4]]; TILE_ROWS] =
+        std::array::from_fn(|i| w[i * stride..i * stride + c].as_chunks::<4>().0);
+    for i in 0..c / 4 {
+        for j in 0..TILE_ROWS {
+            let vw = rows[j][i];
+            for k in 0..4 {
+                let vx = input[k][i];
+                acc[j][k] = accumulate(acc[j][k], vw, vx);
+            }
         }
     }
-    let mut s0 = f32x4_extract_lane::<0>(a0)
-        + f32x4_extract_lane::<1>(a0)
-        + f32x4_extract_lane::<2>(a0)
-        + f32x4_extract_lane::<3>(a0);
-    let mut s1 = f32x4_extract_lane::<0>(a1)
-        + f32x4_extract_lane::<1>(a1)
-        + f32x4_extract_lane::<2>(a1)
-        + f32x4_extract_lane::<3>(a1);
-    let mut s2 = f32x4_extract_lane::<0>(a2)
-        + f32x4_extract_lane::<1>(a2)
-        + f32x4_extract_lane::<2>(a2)
-        + f32x4_extract_lane::<3>(a2);
-    let mut s3 = f32x4_extract_lane::<0>(a3)
-        + f32x4_extract_lane::<1>(a3)
-        + f32x4_extract_lane::<2>(a3)
-        + f32x4_extract_lane::<3>(a3);
-    for i in (chunks * 4)..n {
-        let wi = w[i];
-        s0 += wi * x0[i];
-        s1 += wi * x1[i];
-        s2 += wi * x2[i];
-        s3 += wi * x3[i];
+    let mut out = acc.map(|row| row.map(|v| v[0] + v[1] + v[2] + v[3]));
+    for i in c / 4 * 4..c {
+        for j in 0..TILE_ROWS {
+            for k in 0..4 {
+                out[j][k] += w[j * stride + i] * x[k * c + i];
+            }
+        }
     }
-    [s0, s1, s2, s3]
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline]
-fn dot1_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let mut i = 0;
-    let n = a.len();
-    while i + 4 <= n {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-        i += 4;
-    }
-    let mut s = (s0 + s1) + (s2 + s3);
-    while i < n {
-        s += a[i] * b[i];
-        i += 1;
-    }
-    s
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline]
-fn dot4_f32(w: &[f32], x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32]) -> [f32; 4] {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    for i in 0..w.len() {
-        let wi = w[i];
-        s0 += wi * x0[i];
-        s1 += wi * x1[i];
-        s2 += wi * x2[i];
-        s3 += wi * x3[i];
-    }
-    [s0, s1, s2, s3]
+    out
 }
 
 #[inline]
@@ -377,6 +371,93 @@ fn gelu_exact(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_f32(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
+// A linear projection is a one-tap convolution. For longer kernels, keep tap
+// order and trim each tap to its overlap with the input (implicit zero padding).
+fn linear_conv(
+    w: &WeightMat,
+    bias: &[f32],
+    kernel: usize,
+    x: &[f32],
+    t_len: usize,
+    out: &mut [f32],
+    row_buf: &mut Vec<f32>,
+) {
+    let out_dim = w.rows();
+    let stride = w.cols();
+    let c = stride / kernel;
+    if row_buf.len() < TILE_ROWS * stride {
+        row_buf.resize(TILE_ROWS * stride, 0.0);
+    }
+    for dst in out[..t_len * out_dim].chunks_exact_mut(out_dim) {
+        dst.copy_from_slice(bias);
+    }
+    for o in (0..out_dim).step_by(TILE_ROWS) {
+        let n = (out_dim - o).min(TILE_ROWS);
+        for j in 0..n {
+            w.unpack_row(o + j, &mut row_buf[j * stride..(j + 1) * stride]);
+        }
+        for tap in 0..kernel {
+            let offset = tap * c;
+            let x0 = tap.saturating_sub(kernel / 2);
+            let y0 = (kernel / 2).saturating_sub(tap);
+            let limit = t_len.saturating_sub(x0 + y0);
+            let mut t = 0;
+            if n == TILE_ROWS {
+                while t + 4 <= limit {
+                    let tile = dot_tile(&row_buf[offset..], &x[(t + x0) * c..], c, stride);
+                    for u in 0..4 {
+                        for j in 0..TILE_ROWS {
+                            out[(t + y0 + u) * out_dim + o + j] += tile[j][u];
+                        }
+                    }
+                    t += 4;
+                }
+            }
+            // Also handles odd output counts and sequences shorter than a tile.
+            while t < limit {
+                let xt = &x[(t + x0) * c..(t + x0 + 1) * c];
+                for j in 0..n {
+                    let start = j * stride + offset;
+                    out[(t + y0) * out_dim + o + j] += dot1_f32(&row_buf[start..start + c], xt);
+                }
+                t += 1;
+            }
+        }
+    }
+}
+
+#[test]
+fn batched_projection_matches_scalar_with_padding_and_tails() {
+    let mut scratch = Vec::new();
+    for (frames, channels, taps) in [(9, 7, 1), (12, 8, 5), (2, 3, 7)] {
+        let cols = channels * taps;
+        let rows = 3;
+        let data: Vec<f32> = (0..rows * cols).map(|i| (i % 13) as f32 - 6.0).collect();
+        let x: Vec<f32> = (0..frames * channels)
+            .map(|i| (i % 11) as f32 - 5.0)
+            .collect();
+        let bias = [3.0, -2.0, 1.0];
+        let mut out = vec![f32::NAN; frames * rows];
+        let mut expected = bias.repeat(frames);
+        for t in 0..frames {
+            for k in 0..taps {
+                let ti = (t + k).wrapping_sub(taps / 2);
+                if ti < frames {
+                    for o in 0..rows {
+                        for c in 0..channels {
+                            expected[t * rows + o] +=
+                                data[o * cols + k * channels + c] * x[ti * channels + c];
+                        }
+                    }
+                }
+            }
+        }
+        let w = WeightMat::F32 { rows, cols, data };
+        linear_conv(&w, &bias, taps, &x, frames, &mut out, &mut scratch);
+        assert_eq!(out, expected);
+    }
+}
+
 struct LinearLayer {
     w: WeightMat,
     b: Vec<f32>,
@@ -390,35 +471,7 @@ impl LinearLayer {
     }
 
     fn forward(&self, x: &[f32], t_len: usize, out: &mut [f32], row_buf: &mut Vec<f32>) {
-        let out_dim = self.w.rows();
-        let in_dim = self.w.cols();
-        if row_buf.len() < in_dim {
-            row_buf.resize(in_dim, 0.0);
-        }
-        let w_row = &mut row_buf[..in_dim];
-        for o in 0..out_dim {
-            self.w.unpack_row(o, w_row);
-            let bias = self.b[o];
-            let mut t = 0;
-            while t + 4 <= t_len {
-                let d = dot4_f32(
-                    w_row,
-                    &x[t * in_dim..(t + 1) * in_dim],
-                    &x[(t + 1) * in_dim..(t + 2) * in_dim],
-                    &x[(t + 2) * in_dim..(t + 3) * in_dim],
-                    &x[(t + 3) * in_dim..(t + 4) * in_dim],
-                );
-                out[t * out_dim + o] = d[0] + bias;
-                out[(t + 1) * out_dim + o] = d[1] + bias;
-                out[(t + 2) * out_dim + o] = d[2] + bias;
-                out[(t + 3) * out_dim + o] = d[3] + bias;
-                t += 4;
-            }
-            while t < t_len {
-                out[t * out_dim + o] = dot1_f32(w_row, &x[t * in_dim..(t + 1) * in_dim]) + bias;
-                t += 1;
-            }
-        }
+        linear_conv(&self.w, &self.b, 1, x, t_len, out, row_buf);
     }
 
     fn forward_gelu(&self, x: &[f32], t_len: usize, out: &mut [f32], row_buf: &mut Vec<f32>) {
@@ -473,7 +526,6 @@ impl LayerNorm {
 struct Conv1dLayer {
     w: WeightMat,
     b: Vec<f32>,
-    in_ch: usize,
     out_ch: usize,
     k: usize,
 }
@@ -482,33 +534,11 @@ impl Conv1dLayer {
     fn read(r: &mut Reader, out_ch: usize, in_ch: usize, k: usize) -> Result<Self, String> {
         let w = r.read_mat(out_ch, in_ch * k)?;
         let b = r.read_1d(out_ch)?;
-        Ok(Self { w, b, in_ch, out_ch, k })
+        Ok(Self { w, b, out_ch, k })
     }
 
     fn forward(&self, x: &[f32], t_len: usize, out: &mut [f32], row_buf: &mut Vec<f32>) {
-        let pad = (self.k / 2) as isize;
-        let stride_w = self.in_ch * self.k;
-        if row_buf.len() < stride_w {
-            row_buf.resize(stride_w, 0.0);
-        }
-        for t in 0..t_len {
-            out[t * self.out_ch..(t + 1) * self.out_ch].copy_from_slice(&self.b);
-        }
-        let w_row = &mut row_buf[..stride_w];
-        for o in 0..self.out_ch {
-            self.w.unpack_row(o, w_row);
-            for ki in 0..self.k {
-                let wk = &w_row[ki * self.in_ch..(ki + 1) * self.in_ch];
-                let shift = ki as isize - pad;
-                for t in 0..t_len {
-                    let ti = t as isize + shift;
-                    if ti >= 0 && (ti as usize) < t_len {
-                        let xt = &x[ti as usize * self.in_ch..(ti as usize + 1) * self.in_ch];
-                        out[t * self.out_ch + o] += dot1_f32(wk, xt);
-                    }
-                }
-            }
-        }
+        linear_conv(&self.w, &self.b, self.k, x, t_len, out, row_buf);
     }
 }
 
@@ -674,6 +704,8 @@ struct VarPredictor {
     c2: Conv1dLayer,
     n2: LayerNorm,
     out: LinearLayer,
+    #[cfg(feature = "dev-hooks")]
+    head_offset: usize,
 }
 
 impl VarPredictor {
@@ -682,8 +714,14 @@ impl VarPredictor {
         let n1 = LayerNorm::read(r, dim)?;
         let c2 = Conv1dLayer::read(r, dim, dim, 3)?;
         let n2 = LayerNorm::read(r, dim)?;
+        #[cfg(feature = "dev-hooks")]
+        let head_offset = r.pos;
         let out = LinearLayer::read(r, out_ch, dim)?;
-        Ok(Self { c1, n1, c2, n2, out })
+        Ok(Self {
+            c1, n1, c2, n2, out,
+            #[cfg(feature = "dev-hooks")]
+            head_offset,
+        })
     }
 
     fn forward(&self, x: &[f32], n_len: usize, row_buf: &mut Vec<f32>) -> Vec<f32> {
@@ -703,6 +741,8 @@ impl VarPredictor {
         }
         let mut y = vec![0.0f32; n_len * out_ch];
         self.out.forward(&h2, n_len, &mut y, row_buf);
+        #[cfg(feature = "dev-hooks")]
+        training::hidden(self.head_offset, &h2);
         y
     }
 }
@@ -797,12 +837,13 @@ fn istft_1024_center(spec_out: &[f32], t_len: usize) -> Vec<f32> {
 
     let pad = N_FFT / 2;
     let out_len = full_len.saturating_sub(2 * pad);
-    let mut out = Vec::with_capacity(out_len);
+    // Remove the center padding while normalizing, reusing the overlap-add buffer.
     for i in 0..out_len {
         let e = env[pad + i];
-        out.push(if e > 1e-8 { y[pad + i] / e } else { 0.0 });
+        y[i] = if e > 1e-8 { y[pad + i] / e } else { 0.0 };
     }
-    out
+    y.truncate(out_len);
+    y
 }
 
 // ---------------- Embedded Compact Neural Vocal Sound Blueprint ----------------
@@ -822,6 +863,8 @@ struct TokMeta {
     word_idx: i32,
     clause_idx: i32,
     stress: u8,
+    focus: bool,
+    punc: char,
 }
 
 #[derive(Clone, Copy)]
@@ -1036,9 +1079,10 @@ impl NeuralVoice {
             return Err("invalid neural voice magic (expected TTSN)".to_string());
         }
         let ver = r.u32()?;
-        if ver != 1 && ver != VERSION {
+        if !(1..=VERSION).contains(&ver) {
             return Err(format!("unsupported TTSN version {ver}"));
         }
+        r.version = ver;
         let dim = r.u32()? as usize;
         let enc_layers = r.u32()? as usize;
         let dec_layers = r.u32()? as usize;
@@ -1058,10 +1102,19 @@ impl NeuralVoice {
         if n_fft != N_FFT || hop != HOP || n_mels != 100 || vocab != 46 || post_layers < 2 {
             return Err(format!("unsupported TTSN geometry: n_fft={n_fft} hop={hop} mels={n_mels} vocab={vocab}"));
         }
+        // Bound allocations before reading compressed sizes, also on wasm32.
+        if !dim.is_multiple_of(4)
+            || [dim, post_dim, voc_dim].iter().any(|&n| !(1..=1024).contains(&n))
+            || !(1..=4096).contains(&voc_mlp) || !(1..=63).contains(&voc_k)
+            || [enc_layers, dec_layers, post_layers, voc_layers].iter().any(|&n| n > 64)
+        {
+            return Err("unsupported TTSN network dimensions".into());
+        }
         let spk_f0_mean = [r.f32()?, r.f32()?];
         let spk_f0_std = [r.f32()?.max(0.15), r.f32()?.max(0.15)];
         let _e_mean = r.f32()?;
         let _e_std = r.f32()?;
+        let bank_offset = if ver >= 3 { r.u32()? as usize } else { 0 };
 
         let tok_emb = r.read_mat(vocab, dim)?.unpack_all();
         let stress_emb = r.read_mat(3, dim)?.unpack_all();
@@ -1116,11 +1169,14 @@ impl NeuralVoice {
         let voc_final_norm = LayerNorm::read(&mut r, voc_dim)?;
         let voc_head = LinearLayer::read(&mut r, N_BINS * 2, voc_dim)?;
 
-        // Optional embedded neural vocal sound bank (TTSN v2)
+        // A v3/v4 speech-only file has an explicit zero count. A v2 file may
+        // end immediately after the vocoder.
         let mut sounds = Vec::new();
-        if ver >= 2 && r.pos + 4 <= bytes.len() {
+        if ver >= 3 && bank_offset != r.pos {
+            return Err("incorrect TTSN sound bank offset".into());
+        }
+        if ver >= 2 && (ver >= 3 || r.pos < bytes.len()) {
             let n_sounds = r.u32()? as usize;
-            sounds.reserve(n_sounds);
             for _ in 0..n_sounds {
                 let id_len = r.u8()? as usize;
                 let id_bytes = r.take(id_len)?;
@@ -1131,7 +1187,14 @@ impl NeuralVoice {
                 let n_frames = r.u32()? as usize;
                 let mel_min = r.f32()?;
                 let mel_scale = r.f32()?;
-                let data = r.take(n_frames * n_mels)?.to_vec();
+                if !(4..=4096).contains(&n_frames) {
+                    return Err("invalid TTSN sound length".into());
+                }
+                let data = if ver >= 3 {
+                    r.sound_mel(n_frames, n_mels)?
+                } else {
+                    r.take(n_frames * n_mels)?.to_vec()
+                };
                 sounds.push(NeuralSound {
                     id,
                     gender,
@@ -1141,6 +1204,9 @@ impl NeuralVoice {
                     data,
                 });
             }
+        }
+        if ver >= 3 && r.pos != bytes.len() {
+            return Err("trailing data in TTSN overlay".into());
         }
 
         Ok(Self {
@@ -1195,8 +1261,12 @@ impl NeuralVoice {
             blk.forward_inplace(&mut vh, t_len, &mut buf_a, &mut buf_b, &mut row_buf);
         }
         self.voc_final_norm.forward_inplace(&mut vh, t_len);
-        let mut spec = vec![0.0f32; t_len * (2 * N_BINS)];
+        // The expanded MLP scratch is large enough for the entire spectrum in Vocos.
+        drop(buf_a);
+        let mut spec = buf_b;
+        spec.resize(t_len * (2 * N_BINS), 0.0);
         self.voc_head.forward(&vh, t_len, &mut spec, &mut row_buf);
+        drop(vh);
         istft_1024_center(&spec, t_len)
     }
 
@@ -1458,76 +1528,13 @@ impl NeuralVoice {
         Some((pcm, synced))
     }
 
-    fn clauses_to_tokens(clauses: &[&Clause], start_word: i32, start_clause: i32) -> (Vec<TokMeta>, i32, i32) {
-        let mut toks = Vec::new();
-        toks.push(TokMeta {
-            feats: [0, 0, 0, 0, 0],
-            ph: Ph::SIL,
-            word_idx: -1,
-            clause_idx: -1,
-            stress: 0,
-        }); // <BOS>
-        let mut w_idx = start_word;
-        let mut c_idx = start_clause;
-        for clause in clauses {
-            let ctype: usize = if clause.is_yes_no_question {
-                3
-            } else if clause.is_question {
-                2
-            } else if clause.is_exclaim {
-                4
-            } else if matches!(clause.punc, ',' | ';' | ':') {
-                1
-            } else {
-                0
-            };
-            for w in &clause.words {
-                let wt: usize = match w.weight {
-                    Weight::Weak => 0,
-                    Weight::Light => 1,
-                    Weight::Content => 2,
-                };
-                for (pi, p) in w.phones.iter().enumerate() {
-                    let pid = p.ph as usize;
-                    if pid > 0 {
-                        let ws = usize::from(pi == 0);
-                        let st = (p.stress as usize).min(2);
-                        toks.push(TokMeta {
-                            feats: [pid, st, wt, ctype, ws],
-                            ph: p.ph,
-                            word_idx: w_idx,
-                            clause_idx: c_idx,
-                            stress: st as u8,
-                        });
-                    }
-                }
-                w_idx += 1;
-            }
-            let punc_tok = match ctype {
-                1 => 41,
-                0 => 42,
-                2 => 43,
-                3 => 44,
-                _ => 45,
-            };
-            toks.push(TokMeta {
-                feats: [punc_tok, 0, 0, ctype, 0],
-                ph: Ph::SIL,
-                word_idx: -1,
-                clause_idx: c_idx,
-                stress: 0,
-            });
-            c_idx += 1;
-        }
-        (toks, w_idx, c_idx)
-    }
-
     fn synthesize_chunk(
         &self,
         toks: &[TokMeta],
         spk: usize,
         cfg: &VoiceConfig,
-        chunk_idx: u32,
+        rng: &mut crate::timeline::Rng,
+        delivery: &prosody::Delivery,
     ) -> (Vec<f32>, Vec<MelFrameMeta>) {
         let n_len = toks.len();
         if n_len < 3 {
@@ -1574,68 +1581,91 @@ impl NeuralVoice {
         // 3. Variance Adaptors (Duration, Pitch, Energy)
         let log_dur = self.dur_pred.forward(&h, n_len, &mut row_buf);
         let mut p_hat = self.pitch_pred.forward(&h, n_len, &mut row_buf);
-        let e_hat = self.energy_pred.forward(&h, n_len, &mut row_buf);
+        let mut e_hat = self.energy_pred.forward(&h, n_len, &mut row_buf);
 
         let laugh = (cfg.laughter as f32).clamp(0.0, 1.0);
         let default_pitch = if spk == 1 { 190.5f64 } else { 98.0f64 };
         let default_expr = if spk == 1 { 1.17f32 } else { 1.21f32 };
         let laugh_pitch_lift = (2.0f64.powf(2.0 * laugh as f64 / 12.0)) * cfg.pitch_hz.clamp(55.0, 480.0);
-        let pitch_shift = ((laugh_pitch_lift / default_pitch).ln() as f32) / self.spk_f0_std[spk];
-        let pitch_scale = ((cfg.expressiveness as f32 / default_expr) * (1.0 + 0.35 * laugh)).clamp(0.4, 2.2);
-        let speed = ((cfg.speed as f32) * (1.0 + 0.04 * laugh)).clamp(0.45, 2.2);
+        // Offset the studio voices relative to the pitch control. At the
+        // default settings the female speaker measured ~207 Hz vs 190.5,
+        // and the male speaker had very wide excursions on emphatic lines.
+        let pitch_ratio = laugh_pitch_lift / default_pitch * if spk == 1 { 0.92 } else { 0.96 };
+        let pitch_shift = ((pitch_ratio.ln() as f32) / self.spk_f0_std[spk]).clamp(-2.5, 2.5);
+        // Calibrate after phrase shaping. Wider raw female contours reduce
+        // the stress correction in female_contour, cancelling much of a
+        // range increase applied at the predictor.
+        let range = if spk == 1 { 1.075 } else { 0.95 };
+        let pitch_scale = (cfg.expressiveness as f32 / default_expr * range * (1.0 + 0.35 * laugh)).clamp(0.0, 2.2);
+        let speed = (cfg.speed as f32 * (1.0 + 0.04 * laugh + delivery.rate)).clamp(0.45, 2.2);
+        let semitone = std::f32::consts::LN_2 / (12.0 * self.spk_f0_std[spk]);
+        let register = delivery.pitch * semitone;
 
-        let mut rng_state = cfg.seed.wrapping_mul(0x9E37_79B9) ^ chunk_idx.wrapping_mul(0x85EB_CA6B);
-        let mut next_u = || -> f32 {
-            if cfg.seed == 0 && laugh == 0.0 {
-                return 0.0;
-            }
-            rng_state ^= rng_state << 13;
-            rng_state ^= rng_state >> 17;
-            rng_state ^= rng_state << 5;
-            (rng_state as f32 / u32::MAX as f32) * 2.0 - 1.0
-        };
-        let micro_var = (cfg.variation as f32).clamp(0.0, 1.5) * 0.04 + laugh * 0.05;
-
+        // Pitch and tempo drift across words. Keep both ends of each
+        // predicted pitch glide together, including with the default seed.
+        let variation = cfg.variation.clamp(0.0, 1.0) as f32 + laugh;
+        let mut accent = 0.0;
+        let mut tempo = 0.0;
         let p_ch = if self.version >= 2 { 3 } else { 2 };
         let e_ch = if self.version >= 2 { 2 } else { 1 };
-        for i in 0..n_len {
-            let p_jit = if cfg.seed != 0 || laugh > 0.0 { next_u() * micro_var * 2.5 } else { 0.0 };
-            let sh = pitch_shift.clamp(-2.5, 2.5) + p_jit;
-            p_hat[i * p_ch] = p_hat[i * p_ch] * pitch_scale + sh;
-            if p_ch == 3 {
-                p_hat[i * p_ch + 1] = p_hat[i * p_ch + 1] * pitch_scale + sh;
+        let mut durs = Vec::with_capacity(n_len);
+        for (i, tm) in toks.iter().enumerate() {
+            if tm.feats[4] == 1 {
+                accent = 0.35 * accent + 0.065 * (rng.uniform() as f32 * 2.0 - 1.0) * variation;
+                tempo = 0.55 * tempo + 0.025 * (rng.uniform() as f32 * 2.0 - 1.0) * variation;
+            }
+            // A small lift and a little extra time on the stressed vowel
+            // distinguish contrasting words without changing their phones.
+            let focus = if tm.focus { 1.0 } else { 0.0 };
+            for p in &mut p_hat[i * p_ch..(i + 1) * p_ch - 1] {
+                *p += accent + focus * semitone;
+            }
+            let energy = tm.energy_accent(spk == 1) * pitch_scale.min(1.25);
+            for e in &mut e_hat[i * e_ch..(i + 1) * e_ch] {
+                *e += energy;
+            }
+
+            let predicted = log_dur[i].clamp(-2.0, 4.5).exp_m1().max(0.0);
+            let hops = if i == 0 {
+                (predicted / speed).max(3.0)
+            } else if i + 1 == n_len {
+                // Preserve the tail used by the vocoder, even at high speed.
+                (predicted / speed).max(6.0)
+            } else if tm.ph == Ph::SIL {
+                let tag = tm.punc == ',' && prosody::before_tag(toks, i);
+                let pause = prosody::pause_hops(predicted, tm.punc, cfg.pauses as f32);
+                (if tag { 0.68 * pause } else { pause }) / speed
+            } else {
+                let rhythm = tm.duration_accent(spk == 1) * pitch_scale;
+                (predicted * (1.0 + tempo + rhythm) / speed).max(1.0)
+            };
+            durs.push(hops.round().clamp(0.0, 75.0) as usize);
+        }
+        prosody::shape_phrases(toks, &durs, &mut p_hat, p_ch, speed, spk == 1);
+        #[cfg(feature = "dev-hooks")]
+        training::durations(&durs);
+        for phone in p_hat.chunks_exact_mut(p_ch) {
+            for p in &mut phone[..p_ch - 1] {
+                // Soften unusually deep falls in the lower voice without
+                // compressing the rest of its pitch range.
+                if spk == 0 && *p < -1.12 {
+                    *p += 0.46 * (-1.12 - *p);
+                }
+                *p = (*p + register) * pitch_scale + pitch_shift;
             }
         }
 
-        let mut p_emb = vec![0.0f32; n_len * dim];
-        let mut e_emb = vec![0.0f32; n_len * dim];
-        self.pitch_emb.forward(&p_hat, n_len, &mut p_emb, &mut row_buf);
-        self.energy_emb.forward(&e_hat, n_len, &mut e_emb, &mut row_buf);
+        // Reuse encoder scratch for the pitch and energy projections.
+        buf_a.resize(n_len * dim, 0.0);
+        buf_b.resize(n_len * dim, 0.0);
+        self.pitch_emb.forward(&p_hat, n_len, &mut buf_a, &mut row_buf);
+        self.energy_emb.forward(&e_hat, n_len, &mut buf_b, &mut row_buf);
         for i in 0..n_len * dim {
-            h[i] += p_emb[i] + e_emb[i];
+            h[i] += buf_a[i] + buf_b[i];
         }
 
         // 4. Length Regulator + Intra-Phone Relative Phase (& exact Mel-frame alignment metadata!)
-        let mut durs = vec![0usize; n_len];
-        let mut t_len = 0usize;
-        for (i, tm) in toks.iter().enumerate() {
-            let pid = tm.feats[0];
-            let d_jit = if cfg.seed != 0 || laugh > 0.0 { 1.0 + next_u() * micro_var } else { 1.0 };
-            let raw = (log_dur[i].clamp(-2.0, 4.5).exp() - 1.0).max(0.0) * d_jit / speed;
-            let min_d = if (1..=40).contains(&pid) { 1.0 } else { 0.0 };
-            let mut d = raw.max(min_d).round().clamp(0.0, 75.0) as usize;
-            if i == 0 && d < 3 {
-                d = 3;
-            }
-            if i == n_len - 1 && d < 6 {
-                d = 6;
-            }
-            durs[i] = d;
-            t_len += d;
-        }
-        if t_len < 4 {
-            return (Vec::new(), Vec::new());
-        }
+        let t_len = durs.iter().sum::<usize>();
 
         let f_ch = if self.version >= 2 { 7 } else { 4 };
         let mut h_up = vec![0.0f32; t_len * dim];
@@ -1693,11 +1723,13 @@ impl NeuralVoice {
             }
             cur += d;
         }
-        let mut fr_proj = vec![0.0f32; t_len * dim];
-        self.frame_emb.forward(&fr_feat, t_len, &mut fr_proj, &mut row_buf);
+        drop(h);
+        buf_a.resize(t_len * dim, 0.0);
+        self.frame_emb.forward(&fr_feat, t_len, &mut buf_a, &mut row_buf);
         for i in 0..t_len * dim {
-            h_up[i] += fr_proj[i];
+            h_up[i] += buf_a[i];
         }
+        drop(fr_feat);
 
         // 5. Mel Decoder + Multi-Layer PostNet
         for blk in &self.dec_blocks {
@@ -1707,21 +1739,25 @@ impl NeuralVoice {
         let mut mel = vec![0.0f32; t_len * self.n_mels];
         self.mel_out.forward(&h_up, t_len, &mut mel, &mut row_buf);
 
-        let mut p_cur = mel.clone();
+        drop(h_up);
+        // Alternate the two decoder buffers through PostNet. Keep only the resulting
+        // Mel features and timing metadata alive when the larger vocoder runs.
         for (li, conv) in self.post_convs.iter().enumerate() {
-            let mut p_next = vec![0.0f32; t_len * conv.out_ch];
-            conv.forward(&p_cur, t_len, &mut p_next, &mut row_buf);
+            let input = if li == 0 { &mel } else { &buf_a };
+            buf_b.resize(t_len * conv.out_ch, 0.0);
+            conv.forward(input, t_len, &mut buf_b, &mut row_buf);
             if let Some(norm) = self.post_norms.get(li) {
-                norm.forward_inplace(&mut p_next, t_len);
-                for v in p_next.iter_mut() {
+                norm.forward_inplace(&mut buf_b, t_len);
+                for v in buf_b.iter_mut() {
                     *v = gelu_exact(*v);
                 }
             }
-            p_cur = p_next;
+            std::mem::swap(&mut buf_a, &mut buf_b);
         }
         for i in 0..mel.len() {
-            mel[i] += p_cur[i];
+            mel[i] += buf_a[i];
         }
+        drop((buf_a, buf_b));
 
         // 6. Vocos-24kHz Vocoder
         let pcm = self.vocode_mel(&mel, t_len);
@@ -1883,44 +1919,29 @@ impl NeuralVoice {
         }
 
         let spk = usize::from(cfg.gender == Gender::Female);
-        let mut groups: Vec<Vec<&Clause>> = Vec::new();
-        let mut cur_grp: Vec<&Clause> = Vec::new();
-        let mut cur_words = 0usize;
-        for c in &plan.clauses {
-            if !cur_grp.is_empty() && cur_words + c.words.len() > 24 {
-                groups.push(std::mem::take(&mut cur_grp));
-                cur_words = 0;
-            }
-            cur_words += c.words.len();
-            let ends_sent = !matches!(c.punc, ',' | ';' | ':');
-            cur_grp.push(c);
-            if ends_sent {
-                groups.push(std::mem::take(&mut cur_grp));
-                cur_words = 0;
-            }
-        }
-        if !cur_grp.is_empty() {
-            groups.push(cur_grp);
-        }
-
-        let gap_sec = (0.14 * cfg.pauses.clamp(0.0, 2.5) / cfg.speed.clamp(0.5, 2.0)).clamp(0.0, 0.45);
-        let gap_frames = (gap_sec * crate::FRAME_RATE as f64).round() as usize;
-        let gap_samples = gap_frames * SAMPLES_PER_FRAME;
+        let groups = prosody::chunks(plan);
+        let mut rng = crate::timeline::Rng::new(cfg.seed, &plan.normalized);
+        let mut phrase_rng = crate::timeline::Rng::new(cfg.seed ^ 0xB526_EC81, &plan.normalized);
+        let mut delivery = prosody::Delivery::default();
         let base_f0 = cfg.pitch_hz.clamp(55.0, 480.0);
-
         let mut samples: Vec<f32> = Vec::new();
         let mut synced_frames: Vec<Frame> = Vec::new();
-        let mut word_cursor = 0i32;
-        let mut clause_cursor = 0i32;
-
-        for (gi, grp) in groups.iter().enumerate() {
-            let (toks, next_w, next_c) = Self::clauses_to_tokens(grp, word_cursor, clause_cursor);
-            word_cursor = next_w;
-            clause_cursor = next_c;
-            let (mut chunk, mel_meta) = self.synthesize_chunk(&toks, spk, cfg, gi as u32);
+        let mut spoken_seconds = 0.0;
+        #[cfg(feature = "dev-hooks")]
+        training::utterance(spk, groups.len(), self.dim);
+        for (index, toks) in groups.iter().enumerate() {
+            #[cfg(feature = "dev-hooks")]
+            training::chunk(synced_frames.len(), toks);
+            let (mut chunk, mel_meta) = self.synthesize_chunk(toks, spk, cfg, &mut rng, &delivery);
             if chunk.is_empty() {
                 continue;
             }
+            pad_pcm_to_frame_multiple(&mut chunk);
+            delivery::balance_accents(&mut chunk, &mel_meta, spk == 1);
+            if spk == 1 && toks.last().is_some_and(|t| prosody::falling(t.feats[0])) {
+                delivery::support_ending(&mut chunk, &mel_meta);
+            }
+            delivery::finish_chunk(&mut chunk, cfg);
             let fade = 120.min(chunk.len() / 2);
             for i in 0..fade {
                 let g = i as f32 / fade.max(1) as f32;
@@ -1928,20 +1949,20 @@ impl NeuralVoice {
                 let e = chunk.len() - 1 - i;
                 chunk[e] *= g;
             }
-            pad_pcm_to_frame_multiple(&mut chunk);
-
-            if !samples.is_empty() && gap_frames > 0 {
-                let f0_idx = synced_frames.len();
-                for k in 0..gap_frames {
-                    let t_sec = (f0_idx + k) as f64 * (FRAME_MS / 1000.0);
-                    synced_frames.push(silent_rest_frame(t_sec, base_f0));
-                }
-                samples.resize(samples.len() + gap_samples, 0.0);
-            }
 
             let c_frames = Self::build_chunk_frames(&chunk, &mel_meta, cfg, synced_frames.len());
             synced_frames.extend(c_frames);
             samples.extend_from_slice(&chunk);
+
+            spoken_seconds += chunk.len() as f64 * cfg.speed / crate::SAMPLE_RATE as f64;
+            if index + 1 < groups.len() {
+                delivery.advance(&mut phrase_rng, cfg);
+                let punc = toks.last().unwrap().punc;
+                delivery::append_gap(&mut samples, &mut synced_frames, cfg, punc, spoken_seconds, delivery.pause);
+                if !crate::plan::is_continuation_mark(punc) {
+                    spoken_seconds = 0.0;
+                }
+            }
         }
 
         // Level active speech RMS consistently across male/female (~0.105) so neural speech

@@ -25,7 +25,7 @@ fn voice_by_name(name: &str) -> Option<VoiceConfig> {
 fn main() {
     if !tts::DEV_HOOKS {
         // a measurement must never run on silently ignored overrides
-        for var in ["VS_TUNE", "VS_DUR_FILE", "VS_F0_FILE", "VS_FORMANT_FILE", "VS_FRAMES_DUMP", "VS_FEATURES_FILE"] {
+        for var in ["VS_TUNE", "VS_DUR_FILE", "VS_F0_FILE", "VS_FORMANT_FILE", "VS_FRAMES_DUMP", "VS_FEATURES_FILE", "VS_PROSODY_FILE"] {
             if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
                 eprintln!("{var} is set, but this build has no development hooks: build with --features dev-hooks");
                 std::process::exit(2);
@@ -202,7 +202,7 @@ fn main() {
                     2
                 } else if clause.is_exclaim {
                     4
-                } else if matches!(clause.punc, ',' | ';' | ':') {
+                } else if clause.is_continuation() {
                     1
                 } else {
                     0

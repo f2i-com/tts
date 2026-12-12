@@ -1,8 +1,10 @@
 //! # TTS (`tts.computer`)
 //!
-//! A physical human vocal-tract speech and singing synthesizer: English text or musical
-//! notes in, 24 kHz audio out. Zero recordings, zero neural networks, zero external crates —
-//! every sample is computed directly from vocal-tract physics:
+//! Synthesize English speech and singing as 24 kHz audio with no external crates.
+//! The default voice uses a physical model of the vocal tract. An optional overlay
+//! adds two neural speech voices that run locally on the CPU.
+//!
+//! The physical synthesizer follows this path.
 //!
 //! text → normalization → pronunciation (lexicon + rules) → prosody (durations, intonation)
 //! → 5 ms articulation frames → glottal source + vocal-tract filter → 24 kHz PCM.

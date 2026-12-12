@@ -426,7 +426,7 @@ fn room_taps() -> &'static [(u16, f32)] {
 /// feedback delay lines was tried first and measured worse than no room at all: the tail has
 /// to be as featureless as noise.) The tail is computed at half the sample rate - walls absorb
 /// the top end anyway - which keeps it cheap.
-struct Room {
+pub(crate) struct Room {
     /// Ring buffer plus `ROOM_BLOCK` guard slots mirroring `buf[0..ROOM_BLOCK]` so 4-sample
     /// blocked reads never wrap mid-block while keeping the buffer in 16 KB (L1-resident).
     buf: Box<[f32; ROOM_LEN + ROOM_BLOCK]>,
@@ -443,7 +443,7 @@ struct Room {
 impl Room {
     /// `amount`: 0 = dry, 0.25 = the default (tail 24 dB below the voice), 0.5 = 18 dB
     /// below, 1 = 12 dB below.
-    fn new(amount: f64) -> Room {
+    pub(crate) fn new(amount: f64) -> Room {
         Room {
             buf: Box::new([0.0; ROOM_LEN + ROOM_BLOCK]),
             taps: room_taps(),
@@ -459,7 +459,7 @@ impl Room {
     /// Adds the room's tail onto one full 120-sample control frame in-place, processing 4
     /// half-rate samples per tap pass (4x fewer tap reads and random lookups, bit-exact).
     #[inline(never)]
-    fn add_frame(&mut self, frame: &mut [f64; SAMPLES_PER_FRAME]) {
+    pub(crate) fn add_frame(&mut self, frame: &mut [f64; SAMPLES_PER_FRAME]) {
         const HALF_FRAME: usize = SAMPLES_PER_FRAME / 2; // 60 = 15 * ROOM_BLOCK
         let buf = &mut *self.buf;
         let taps = self.taps;

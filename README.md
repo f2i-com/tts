@@ -2,19 +2,29 @@
 
 **TTS** ([tts.computer](https://tts.computer)) is a human voice and singing synthesizer written in pure Rust and compiled to a **single self-contained WebAssembly file (`tts.wasm`)**.
 
-English text, multi-voice dialogue scripts, or musical notes & lyrics go in — 24 kHz audio comes out — computed entirely from a physical model of the human vocal tract (**zero bundled models, zero audio samples, zero servers, and zero external dependencies**). When you want studio-grade neural realism right on the client's CPU, optionally load the **13 MB `neural.ttsn` voice + SFX overlay** at runtime in one line — still 100% pure Rust/WebAssembly, running **~13× faster than real time** in the browser with zero GPU or server calls.
+TTS turns English text, dialogue scripts, or notes and lyrics into 24 kHz audio. The default physical synthesizer has no bundled weights, recordings or external dependencies. For neural speech on the client CPU, load **`neural.ttsn` (9.51 MiB)**. Both modes run locally in Rust or WebAssembly without a GPU or server.
 
-- **Single-file self-contained `tts.wasm`** (~1.88 MB raw, ~643 KB gzipped) — **0 external WASM imports**, **0 bundled weights**, with the complete JavaScript `TTS` SDK baked directly inside `tts.wasm` itself (grab it from [GitHub Releases](https://github.com/f2i-com/tts/releases))
-- **Optional client-CPU neural voice + vocal SFX overlay (`neural.ttsn`, 13.07 MB raw / 11.56 MB gzipped)** — loads in ~10 ms via `voice.loadOverlay(bytes)`, runs at **~12.8× real time** (speech) and **~15.4× real time** (laughter/SFX) on client CPU via WASM SIMD128, reaching **4.35 / 4.32 UTMOS** (female) and **4.29 / 4.28 UTMOS** (male) with **3.4% / 3.5% blind phoneme error rate** and **4.21 / 4.53 SQUIM** — plus an ultra-light **185 KB Bark polish overlay** (`male.ttso` / `female.ttso`)
+- **Single-file self-contained `tts.wasm`** (~1.95 MB raw, ~670 KB gzipped) — **0 external WASM imports**, **0 bundled weights**, with the complete JavaScript `TTS` SDK baked directly inside `tts.wasm` itself (grab it from [GitHub Releases](https://github.com/f2i-com/tts/releases))
+- **Two optional neural voices** with 141 vocal sound effects in a single 9.51 MiB [overlay](#optional-neural-voice--sfx-overlay-neuralttsn). The speech-only export is 9.06 MiB. The 185 KB Bark polish overlays (`male.ttso` / `female.ttso`) are also available for physical speech.
 - **~400–500× faster than real time** in pure physical vocal-tract mode; outputs 24 kHz mono PCM or ready-to-save 16-bit WAV
 - **Dynamic voice creation & reuse** (`TTS.randomVoice()`, `voice.randomize()`, `voice.registerVoice()`) — lock any parameters, randomize the rest within human anatomy, and reuse the voice across dialogue and song
 - **Multi-voice scripted dialogue & singing** (`voice.speakScript()`, `voice.sing()`, `voice.singChorus()`) — inline speed, pitch, emotion styles, whispers, breaths, solo melodies, and 4-part harmonies
 - **53 vocal sounds, ten of them kinds of laughter** (`[laugh]`, `[giggle]`, `[sigh]`, `[gasp]`, `[cough]`, `[hmm]`, `[uh-huh]`, `[shh]`, `[whistle]` …, or `voice.sound("laugh")`) — performed physically by the vocal tract by default, or rendered through **141 voice-matched neural SFX blueprints** when `neural.ttsn` is loaded; each for as long as you ask (`[laugh=3s]`), and a voice can laugh *while* it speaks (`[laughing]`, or the `laughter` setting)
 - **200 Hz lip-sync visemes, F0–F3 acoustics, and word/phoneme timings** included with every utterance — locked 1:1 to exact neural token durations and real SFX audio energy when `neural.ttsn` is loaded
 
-### What's New in v1.4
+### New in v1.5.0 — Compact CPU voices
 
-- **Optional 13 MB Client-CPU Neural Voice + Vocal SFX Overlay (`overlays/neural.ttsn`).** A pure-Rust, zero-dependency neural voice engine (`FastPitch-ConvNeXt` `dim=256` acoustic model with smooth intra-phone pitch/energy glides and 4-layer PostNet + `INT4_g32` QAT `Vocos-24kHz` vocoder + 1024-pt radix-2 iSTFT) running directly inside `tts.wasm` with WASM `simd128` 4-frame batched GEMM. Base `tts.wasm` carries zero weights; drop `neural.ttsn` alongside it and call `voice.loadOverlay(bytes)` to jump to **4.35 / 4.32 UTMOS** (female) and **4.29 / 4.28 UTMOS** (male), **4.21 / 4.53 SQUIM**, and **3.4% / 3.5% blind PER** at **~12.8× real time on CPU**. See [Optional Neural Voice & SFX Overlay](#optional-neural-voice--sfx-overlay-neuralttsn).
+- The TTSN v4 overlay is 27.3% smaller than the original v1.4.0 file. It retains both speakers, all vocoder layers and the full set of sound effects. The updated engine loads versions 1 through 4.
+- Pitch and tempo vary slightly across words and successive sentences. The default seed gives a repeatable reading. Set `variation: 0` to remove this drift. The voice keeps its pitch up through lists, gives low yes/no questions a gentle lift and stresses the changing words in short corrections such as “the **blue** one, not the **red** one.”
+- The female neural voice gives flatter phrases more pitch movement and gives stressed vowels slightly more time. On falling phrases the last accent carries into the final vowel. A quiet ending gets up to 2 dB of support before the room effect. Wider pitch glides and rising questions retain their own contours. The standard female preset keeps its 190.5 Hz pitch setting and `expressiveness: 1.17`. Reduce `expressiveness` for a calmer reading.
+- Both `...` and `…` mark a hesitation. A short confirmation such as “didn't you?” follows closely after a comma. A choice such as “tea, juice, or coffee?” ends with a falling pitch. Same-speaker style changes preserve sentence breaks in neural scripts. To specify the length of a break yourself, use a tag such as `[pause=350ms]`.
+- The pronunciation planner uses nearby words to distinguish “Have you **read** it?” from “Can she **read** it?” and “We're **live**” from “We **live** here.” Custom pronunciations take priority when the context is ambiguous.
+- The engine scales sentence breaks with the length of the thought and fits a soft breath inside longer pauses. Set `voice.configure({ breaths: 0, room: 0 })` for quiet pauses and a dry voice. These controls leave word timing intact. Use `pauses` to change the timing and `brightness` to adjust consonant clarity.
+- Matrix operations process two outputs over four frames together on WASM SIMD128, x86-64 SSE and AArch64 NEON. The engine reuses temporary buffers between layers and reads the overlay directly from the WASM input buffer.
+
+### Original v1.4 release
+
+- **Optional neural voice and sound effects.** The v1.4 release introduced a FastPitch-ConvNeXt acoustic model, a four-layer PostNet and a quantized Vocos vocoder. The base WASM file contains no weights.
 - **Voice-Matched Neural Laughter & Vocal Sound Effects (141 Blueprints).** Embedded inside `neural.ttsn` (~1.3 MB) are 141 multi-take, context-seeded, ASR-gated, active-RMS-calibrated vocal sound blueprints across 46 male / 45 female sounds (laughter, chuckles, giggles, guffaws, sighs, gasps, coughs, yawns, throat clears, shushes, reactions). Long repeatable laughs (`[laugh=3s]`) crossfade-stitch multiple takes in Mel space instead of slow-motion stretching, and `[laughing]` weaves a natural trailing chuckle with balanced loudness.
 - **Exact Neural Lip-Sync & Audio-Driven SFX Mouth Animation.** Replaced stretched physical frames in neural mode with exact neural token-duration 5 ms frames (`120` samples/frame locked across multi-sentence pauses, `[laughing]` chuckles, and multi-cue scripts — **~18 ms mean word-onset accuracy** vs audio CTC) plus real audio/Mel-driven jaw, lip, and voicing animation on every neural laugh burst.
 - **Ultra-Light 185 KB Bark Polish Overlays (`overlays/male.ttso`, `overlays/female.ttso`).** An optional 185 KB client-CPU Bark-band spectral refinement pass for projects that want pure physical vocal-tract speed (~400× RT) with warmer spectral balance (`voice.loadOverlay()` auto-detects `.ttsn` vs `.ttso`, and `voice.setOverlayStrength(0..1)` dials the `.ttso` blend).
@@ -116,19 +126,49 @@ fs.writeFileSync("hello.wav", voice.speakWav("Hello from Node!"));
 
 ## Optional Neural Voice & SFX Overlay (`neural.ttsn`)
 
-By default, `tts.wasm` uses **zero model files** and synthesizes everything purely from vocal-tract physics. When you want lifelike neural speech and human laughter/SFX on the client's CPU (no GPU, no server, no external JS dependencies), download **`neural.ttsn`** (**13.07 MB raw / 11.56 MB gzipped**) from [GitHub Releases](https://github.com/f2i-com/tts/releases) (or use `overlays/neural.ttsn` from this repository) and pass its bytes to `voice.loadOverlay(bytes)`.
+Pass the bytes from [`overlays/neural.ttsn`](overlays/neural.ttsn) to `voice.loadOverlay(bytes)` once per voice instance. Deploy the overlay with the engine from the same build. Older engines cannot read v4. Refresh cached copies of both files together.
 
 | Mode | Model Asset | Extra Download | Client-CPU Speed (WASM SIMD128) | Best For |
 |---|---|---:|---:|---|
 | **Vocal tract (DSP)** *(default)* | None | **0 B** | **~400–500× RT** | Instant load, tiny footprint, singing, custom random vocal tracts, whispers |
 | **Bark polish (`.ttso`)** | `male.ttso` / `female.ttso` | **185 KB** each | **~300× RT** | DSP speed & full voice controls with warmer studio spectral balance |
-| **Neural voice + SFX (`.ttsn`)** | **`neural.ttsn`** | **13.07 MB** (11.56 MB gz) | **~12.8× RT** speech / **~15.4× RT** SFX | Lifelike male & female speech + natural laughter, sighs, gasps, coughs & reactions with exact lip-sync |
+| **Neural voice + SFX (`.ttsn`)** | **`neural.ttsn`** | **9.51 MiB** (9.49 MiB gzip) | See CPU measurements below | Two voices, neural laughter, sighs, gasps, coughs and reactions with lip-sync |
+| **Neural speech only** | `neural-speech.ttsn` | **9.06 MiB** | Same speech engine | Identical speech weights, explicit sound cues use the physical synthesizer |
 
 > **Notes on behavior when `neural.ttsn` is loaded:**
 > - One single file (`neural.ttsn`) covers **both male and female voices** plus **141 neural SFX blueprints** (`laugh`, `chuckle`, `giggle`, `guffaw`, `sigh`, `gasp`, `cough`, `ahem`, `yawn`, `shh`, `hmm`, reactions, etc.).
-> - Pitch (`pitchHz`), speaking rate (`speed`), `expressiveness`, `pauses`, `variation`/`seed`, `volume`, and `laughter` (`[laughing]`, `[chuckling]`, `[giggling]`) all steer the neural voice cleanly.
+> - Neural speech responds to `pitchHz`, `speed`, `expressiveness`, `pauses`, `breaths`, `variation`/`seed`, `room`, `brightness`, `volume` and `laughter`. The automatic breath uses the physical renderer and works in the speech-only export.
 > - Whispers (`[whisper]`), singing (`sing` / `singChorus`), and mechanical mouth sounds (`whistle`, `fweet`, `tsk`, `brr`, `raspberry`, `snore`) automatically fall back to the physical vocal-tract synthesizer — so full mixed dialogue scripts work seamlessly.
 > - Call `voice.clearOverlay()` at any time to switch back to pure physical DSP without reloading WASM.
+
+### Smaller speech-only export
+
+Download `neural-speech.ttsn` from the [v1.5.0 release](https://github.com/f2i-com/tts/releases/tag/v1.5.0) to omit the sound bank. To generate the same file locally after building the package, run this command using the Python standard library.
+
+```sh
+python tools/pack_neural.py --speech-only overlays/neural.ttsn pkg/neural-speech.ttsn
+```
+
+Load the resulting file with the same API. Explicit sound cues such as `[laugh]` use the physical renderer. The automatic neural chuckle at the end of `[laughing]` speech requires the full bank.
+
+### Preparing and fine-tuning the compact model
+
+For deployment, use the tuned `overlays/neural.ttsn` in this checkout. To make the v4 **starting weights** for training, get the original `overlays/neural.ttsn` from the `v1.4.0` tag and run `python tools/pack_neural.py original.ttsn base.ttsn` with NumPy installed. The packer keeps the trained INT4 codes, indexes group scales, refits lower-precision row weights, and uses half precision for floating-point tensors. It encodes six-bit Mel values as differences from a prediction based on adjacent times and frequencies. The v4 format uses rANS for integer codes and larger scale-index arrays, with variable-length frequency tables. The engine decodes them once when loading the overlay. Synthesis requires no Python or external libraries.
+
+The current overlay was fine-tuned in three rounds using the local Qwen3-TTS 1.7B CustomVoice model with Ryan and Serena. The first round used 200 English sentence pairs. We added 255 new pairs for the second round, training both voices on 364 pairs and holding out 91. The third round added 265 pairs, bringing the total to 720 sentences read by both voices. We fitted the model on 576 sentences and reserved 144 for validation.
+
+The model learns timing, relative pitch and loudness. The duration fit also uses the spacing between neighbouring vowel centres within a phrase. It removes the typical speed difference for each recording so that the fit can learn where a speaker lingers and where they hurry. The fit couples the ends of adjacent speech sounds to smooth transitions and skips pauses. A separate PostNet adjustment restores a little high-frequency detail where both voices consistently fall below the corresponding reference recordings.
+
+Across the three training rounds, the speaker embeddings, voicing output, vocoder and sound bank stay fixed. The client needs no reference audio or Qwen installation. The engine eases large jumps in volume on high notes, softens deep falls in the lower voice and gives full yes/no questions more lift than short confirmation tags. After shaping a phrase, the engine expands the female pitch range slightly. Both voices sustain a little more pitch through exclamations, tapering the adjustment on notes that are already high.
+
+To fit another set of reference readings, install NumPy, SciPy and SoundFile. Put a JSON array of at least five distinct English sentences in `references/lines.json` with matching `male_000.wav`, `female_000.wav`, `male_001.wav`, `female_001.wav` and so on. Use clean, matched readings at 24 kHz. Training skips the PostNet adjustment if a training recording has a sample rate below 22.05 kHz. Then run
+
+```sh
+cargo build --release --features dev-hooks --example say
+python tools/fit_prosody.py base.ttsn references tuned.ttsn
+```
+
+The tool reserves every fifth sentence for both voices. It prints prediction errors on these examples after rounding the weights to half precision. Compare the rendered voices on fresh text before deploying a new fit. The error report measures agreement with the reference contours. Listener preference needs a separate comparison.
 
 ### Setup in the Browser (ES Module)
 
@@ -140,7 +180,7 @@ import init, { TTS } from "./tts.js";
 await init(); // loads ./tts.wasm
 const voice = new TTS("female");
 
-// Fetch and load the 13 MB client-CPU neural voice + SFX model (~10 ms to parse):
+// Load the neural voices once and reuse this instance.
 const modelBytes = new Uint8Array(await (await fetch("./overlays/neural.ttsn")).arrayBuffer());
 voice.loadOverlay(modelBytes); // returns "any" (handles both male & female + SFX)
 
@@ -204,7 +244,7 @@ std::fs::write("out.wav", speech.to_wav())?;
 ```
 
 ```sh
-# Native CLI with the 13 MB neural voice + SFX overlay:
+# Native CLI with both neural voices and sound effects
 cargo run --release --example say -- --voice female --overlay overlays/neural.ttsn "Hello from TTS!" neural.wav
 cargo run --release --example say -- --script --overlay overlays/neural.ttsn "[female] Guess what! [giggle] [male] [chuckle] Tell me." scene.wav
 
@@ -225,7 +265,7 @@ voice.setOverlayStrength(0.8); // optional 0..1 blend strength (null = model def
 
 ### Self-Hosting `neural.ttsn`
 
-`neural.ttsn` is a plain static binary file — serve it from any CDN, S3 bucket, Cloudflare Pages, Netlify, Vercel, or Nginx/Apache server. Running `npm run build` automatically copies `overlays/*.ttsn` and `overlays/*.ttso` into `dist/overlays/` and configures `dist/_headers` with `Content-Type: application/octet-stream`, CORS (`Access-Control-Allow-Origin: *`), and caching headers. Enabling Brotli/gzip compression on your CDN shrinks the transfer to **~11.56 MB**.
+Serve `neural.ttsn` as a static binary. Running `npm run build` copies `overlays/*.ttsn` and `overlays/*.ttso` into `dist/overlays/` and sets the binary content type, CORS and caching headers in `dist/_headers`. The model is already compressed, so additional gzip compression saves less than 1%.
 
 ---
 
@@ -464,14 +504,14 @@ TTS.noteToHz("F#4");                                // 369.994…
 | `subglottal` | `0–1` | Tracheal coupling while the glottis is open |
 | `pitchCoupling` | `0–1` | Open-quotient widening as pitch rises |
 | `air` | `0–1` | Upper vocal-tract resonances above 5 kHz |
-| `room` | `0–1` | Subtle velvet-noise studio room reflection (`0` = dry, `0.25` = default) |
+| `room` | `0–1` | Studio room reflection (`0` = dry, `0.52` for the standard male and female voices) |
 | `pauses` / `breaths` | `0.3–3` / `0–1` | Clause pause scaling and audible sentence-break inhalations |
 | `laughter` | `0–1` | Laughing while speaking: `0.3` a smile in the voice, `0.6` laughing through the words, `0.9` helpless |
 | `bass` / `presence` / `brightness` | `-12–12` dB | Macro voiced tone shaping |
 | `tone` | `10 × -18–18` dB | 10-band voiced EQ (`TTS.toneBandsHz()`: 125 Hz … 8 kHz) |
 | `formants` | `5 × 0.75–1.35` | Global `[F1, F2, F3, F4, F5]` multipliers |
 | `vowels` | `{ UW: [f1, f2, f3] }` | Per-vowel `[F1, F2, F3]` multipliers (`TTS.vowelNames()`) |
-| `variation` / `seed` | `0–1` / `u32` | Deterministic human word-to-word tempo & pitch drift |
+| `variation` / `seed` | `0–1` / `u32` | Repeatable changes in tempo and pitch across words and sentences |
 | `volume` | `0–4` | Output gain |
 
 ---
@@ -521,7 +561,66 @@ Because `tts.wasm` has **zero host imports**, any WebAssembly runtime (`wasmtime
 5. **Laughter & Vocal Sounds** (`src/vocal.rs`, `src/frames.rs`): Each sound is a short performance for the same renderer — poses for pitch, mouth, voice, breath and hiss — plus a whistled tone for the two sounds made by the air in the mouth rather than the folds. A duration is met by performing more or less of it. Laughing while speaking works on the frames of the speech itself: the pitch lifts, the formants move as the lips spread, and laugh calls are cut into the stressed vowels and added after the sentence.
 6. **Optional Client-CPU Neural Voice & SFX Overlay** (`src/neural.rs`, `src/polish.rs`): When `overlays/neural.ttsn` is loaded, the exact Rust `Plan` phoneme tokens drive a quantized `FastPitch-ConvNeXt` (`dim=256`, smooth intra-phone F0/energy glides, 4-layer PostNet) + `INT4_g32` QAT `Vocos-24kHz` + 1024-pt radix-2 iSTFT pipeline (plus 141 embedded voice-matched Mel SFX blueprints), executing 4-frame batched WASM `simd128` matrix multiplies directly on client CPU and emitting exact neural-duration lip-sync frames locked to `120` samples/frame.
 
-Measured on held-out sentences against real human recordings (`tools/eval.py` & `tools/closeness.py`):
+### CPU measurements
+
+Run `node tools/bench_neural.mjs` after `npm run build:wasm`. To compare builds, pass alternating overlay and WASM paths, for example `node tools/bench_neural.mjs old.ttsn old.wasm overlays/neural.ttsn pkg/tts.wasm`. The benchmark warms up twice and reports median audio seconds per wall-clock second over seven passes. It measures first load from bytes already in memory. The memory figure covers WASM linear memory and excludes JavaScript and browser overhead.
+
+One local run on a Ryzen 9 9950X3D with Node 24.19.0 and SIMD128 gave the following results. Client hardware and browser performance vary.
+
+| Metric | Original v1.4.0 | Initial compact engine and TTSN v3 |
+|---|---:|---:|
+| Overlay bytes, including sound bank | 13,708,629 | 10,173,157 |
+| Gzip bytes | 12,095,536 | 10,104,594 |
+| WASM linear memory after load | 41.50 MiB | 24.56 MiB |
+| First load from memory | 10.6 ms | 37.2 ms |
+| Speech, both voices | 12.62× real time | 17.57× real time |
+| Laughter | 15.31× real time | 21.56× real time |
+
+The smaller download trades extra decoding time at load for lower memory use. Keep the voice instance alive across utterances. On 80 additional prompts per voice (30 Harvard sentences and 50 CMU Arctic sentences), mean predicted naturalness went from 4.29 to 4.31 UTMOS. That change was within measurement uncertainty. Mean SQUIM was 4.44 in both builds, and phoneme error was about 5.9% in both. These are automated estimates.
+
+In a separate run on the same machine, the initial compact engine rendered speech at 17.52× real time and the updated phrasing at 17.63×. Both used the same overlay and 24.56 MiB of WASM memory after loading. The updated WASM grew by 6,246 bytes.
+
+For that phrasing update, across 355 English prompts per voice, mean SQUIM rose from 4.39 to 4.47 and UTMOS from 4.340 to 4.347. Most of the UTMOS change came from the female voice. On the 89 prompts per voice held back from tuning, SQUIM went from 4.50 to 4.57, the small UTMOS change was within measurement uncertainty, and word error was 4.24% in both versions. These automated scores do not measure listener preference.
+
+The subsequent female intonation adjustment widened the average pitch range from 6.87 to 7.77 semitones across 355 lines, measured between the 5th and 95th percentiles of voiced pitch in each recording. For the 85 lines originally below six semitones, the average rose from 5.17 to 6.87. On 120 additional lines held back from tuning, the average rose from 6.78 to 7.71, with no clear change in predicted naturalness or word error. The model files stayed identical.
+
+The Qwen-guided fit and ending adjustments were compared with the previous compact build on 214 different English prompts per voice, separate from the fitting recordings. The female voice's average pitch range rose from 7.71 to 8.10 semitones. Across both voices UTMOS went from 4.338 to 4.324, SQUIM from 4.448 to 4.458 and mean per-clip word error from 3.86% to 4.00%. The automated ratings were mixed. Throughput on the same desktop was 17.38× before and 17.42× after, with unchanged overlay size and WASM linear memory.
+
+The second round kept both overlay sizes unchanged. This run measured 17.09× before and 17.06× after on the same CPU. The WASM engine grew by 1,260 bytes. Both builds used 24.56 MiB of linear memory after loading. Average utterance length increased by 3.1% on the main set.
+
+| Second round | UTMOS before → after | SQUIM before → after | Mean per-clip word error |
+|---|---:|---:|---:|
+| 428 readings, including development prompts | 4.324 → 4.324 | 4.458 → 4.468 | 4.00% → 3.95% |
+| 170 separate readings excluded from tuning | 4.292 → 4.316 | 4.588 → 4.597 | 4.31% → 3.98% |
+
+The separate set contained 85 sentences per voice. Both voices had slightly higher predicted naturalness there, though the differences were within measurement uncertainty. Female word error decreased, while male word error rose by 0.10 percentage points.
+
+#### Third Qwen training round and TTSN v4
+
+The new overlay saves 204,004 bytes compared with the second round. The v4 encoding preserves the precision of the v3 weights and all 141 sound effects. Only the speech predictor weights and final speech PostNet bias change during fitting. The speech-only export saves another 464,747 bytes.
+
+| Same CPU, Node 24.19.0 | Second round | Third round |
+|---|---:|---:|
+| Full overlay | 10,173,157 bytes | 9,969,153 bytes |
+| Speech only | 9,580,504 bytes | 9,504,406 bytes |
+| WASM linear memory after load | 24.56 MiB | 24.38 MiB |
+| First load from memory | 41.5 ms | 46.1 ms |
+| Speech, both voices | 16.30× real time | 16.25× real time |
+
+Both voices had lower timing, pitch and energy prediction errors on the 144 validation sentences. The following comparisons use rendered speech on different text. The first row combines the 214 and 85 prompts per voice used during development. The second uses 120 additional CMU Arctic sentences per voice excluded from fitting and tuning.
+
+| Third round | UTMOS before → after | SQUIM before → after | Mean per-clip word error |
+|---|---:|---:|---:|
+| 598 development readings | 4.322 → 4.295 | 4.504 → 4.530 | 3.96% → 3.92% |
+| 240 additional readings | 4.323 → 4.307 | 4.484 → 4.495 | 3.93% → 4.13% |
+
+On the additional readings, average duration increased by 1.6%. The female pitch range widened from 8.29 to 8.66 semitones and the male range changed from 14.49 to 14.44. The automated quality estimates were mixed. On these readings the differences in the two ratings and word error were within measurement uncertainty.
+
+For speech quality comparisons with the repository evaluation tools, build `cargo build --release --example say` and use `python tools/eval.py score --tag compact --say="--overlay overlays/neural.ttsn"`. See `tools/eval.py` for reference recordings and scoring model requirements.
+
+### Historical release benchmarks
+
+The v1.4 column below refers to the original TTSN v2 overlay. The table compares past releases on held-out sentences against human recordings (`tools/eval.py` and `tools/closeness.py`).
 
 | Metric (male / female) | Original Port | TTS v1.0 | TTS v1.2 | TTS v1.3 (DSP) | **TTS v1.4 + `neural.ttsn`** | Human Recordings |
 |---|---|---|---|---|---|---|
@@ -560,7 +659,7 @@ cargo run --release --example say -- --script "[female] That is ridiculous! [gig
 cargo run --release --example say -- --script "[female, laughing] You should have seen his face! [/laughing] [sigh=1.5s]" laughing.wav
 cargo run --release --example say -- --sing "[bpm=112] C4:1=Shine E4:1=on G4:2=bright" song.wav
 
-# Native CLI with optional 13 MB neural voice + SFX overlay:
+# Native CLI with the optional neural overlay
 cargo run --release --example say -- --voice female --overlay overlays/neural.ttsn "Hello from neural TTS!" neural.wav
 cargo run --release --example say -- --script --overlay overlays/neural.ttsn "[female] Guess what! [giggle] [deep] [chuckle] Tell me." neural_scene.wav
 ```

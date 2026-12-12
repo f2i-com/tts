@@ -561,7 +561,7 @@ function bindTTS(w) {
 
     /**
      * Loads an optional client-CPU voice overlay binary (`Uint8Array` / `ArrayBuffer`):
-     * - `.ttsn` (`neural.ttsn`, ~13 MB): full client-CPU neural voice + voice-matched vocal SFX bank.
+     * - `.ttsn` (`neural.ttsn`): both neural voices on CPU, optionally with the vocal SFX bank.
      * - `.ttso` (`male.ttso` / `female.ttso`, ~185 KB): lightweight Bark spectral polish pass on top of DSP.
      * Returns `"male"`, `"female"`, or `"any"`.
      */

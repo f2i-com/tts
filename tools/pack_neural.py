@@ -1,0 +1,207 @@
+"""Make the compact CPU overlay from the v1.4.0 neural.ttsn (TTSN v2).
+
+    python tools/pack_neural.py original.ttsn overlays/neural.ttsn
+    python tools/pack_neural.py --speech-only overlays/neural.ttsn speech.ttsn
+
+Requires NumPy for quantization only. The second command just removes the SFX
+bank from a v3 or v4 overlay and needs only Python's standard library.
+"""
+import argparse
+import hashlib
+import struct
+from pathlib import Path
+
+# Edit points in the original v1.4 sound bank. Several clips begin with a
+# fragment of the preceding syllable, followed by silence and the actual
+# breath or laugh. Cut in the silence, retaining a little lead-in. The
+# second value restores log-Mel level on breaths masked by a loud syllable.
+# Keys are (sound, speaker, take), values are (frames to skip, log gain).
+BANK_SHA256 = "37da82cff39bb3d5f5c8627a7a50e80c949b53ad54d3d5bf7c0d7cacff84be73"
+CUTS = {
+    ("laugh", 1, 0): (24, 0),
+    ("chuckle", 1, 1): (31, 0),
+    ("snicker", 1, 0): (31, 0),
+    ("gasp", 0, 0): (17, 0),
+    ("gasp", 0, 2): (22, 1.0),
+    ("gasp", 1, 0): (21, 2.0),
+    ("gasp", 1, 1): (34, 0),
+    ("gasp", 1, 2): (18, 1.6),
+    ("inhale", 0, 1): (17, 0),
+    ("exhale", 0, 0): (37, 0),
+    ("exhale", 1, 0): (43, 0.8),
+    ("sigh", 0, 0): (21, 0),
+    ("sigh", 0, 1): (40, 0),
+    ("sigh", 0, 2): (27, 0.9),
+    ("sigh", 1, 0): (22, 0.8),
+    ("shh", 1, 0): (20, 0),
+}
+
+
+def encode(data, alphabet=256):
+    """Byte rANS with four interleaved 32-bit states and 16-bit renormalization.
+
+    Each tensor gets a 4096-slot distribution. Give every used symbol a slot,
+    then apportion the remainder in proportion to the histogram.
+    """
+    from collections import Counter
+
+    counts = Counter(data)
+    slots = 4096 - len(counts)
+    freq = [int(i in counts) + counts[i] * slots // len(data) for i in range(alphabet)]
+    order = sorted(counts, key=lambda i: -(counts[i] * slots % len(data)))
+    for i in order[:4096 - sum(freq)]:
+        freq[i] += 1
+    start = []
+    offset = 0
+    table = bytearray()
+    for f in freq:
+        start.append(offset)
+        offset += f
+        # v4 stores each 0..4096 frequency as one or two unsigned LEB128 bytes.
+        if f < 128:
+            table.append(f)
+        else:
+            table.extend((128 | (f & 127), f >> 7))
+
+    states = [1 << 16] * 4
+    stream = bytearray()
+    for i in reversed(range(len(data))):
+        symbol = data[i]
+        state = states[i % 4]
+        f = freq[symbol]
+        if state >= f << 20:
+            stream.append((state >> 8) & 255)
+            stream.append(state & 255)
+            state >>= 16
+        states[i % 4] = (state // f << 12) + state % f + start[symbol]
+    stream.reverse()
+    return bytes(table) + struct.pack("<4I", *states) + stream
+
+
+# The scale stream needs its own frequency table. On smaller matrices
+# a byte per index is cheaper. Keep this cutoff in sync with packed.rs.
+SCALE_THRESHOLD = 4096
+
+
+def mel_residuals(mel):
+    """Reversible two-dimensional prediction, with zeroes at the edges."""
+    import numpy as np
+
+    # Use signed arithmetic: the extrapolation can be below zero.
+    padded = np.pad(mel.astype(np.int16), ((1, 0), (1, 0)))
+    left = padded[1:, :-1]
+    above = padded[:-1, 1:]
+    prediction = (left + above - padded[:-1, :-1]).clip(np.minimum(left, above), np.maximum(left, above))
+    return ((mel - prediction) & 63).astype("u1").tobytes()
+
+
+def pack(source, speech_only, *, steps=(4, 5, 3), offsets=None):
+    """Pack v2 as v4. Optionally record each output tensor's header offset."""
+    if source[:4] != b"TTSN":
+        raise ValueError("expected a TTSN overlay")
+    version, = struct.unpack_from("<I", source, 4)
+    if version in (3, 4) and speech_only:
+        bank, = struct.unpack_from("<I", source, 84)
+        if not 88 < bank <= len(source) - 4:
+            raise ValueError("invalid sound bank offset")
+        return source[:bank] + bytes(4)
+    if version != 2:
+        raise ValueError("quantize the original v2 file only (avoid repeated rounding)")
+
+    import numpy as np
+
+    # Speaker statistics and geometry are unchanged. Add a bank offset so a
+    # speech-only client can omit the entire bank without touching the weights.
+    out = bytearray(source[:84] + bytes(4))
+    struct.pack_into("<I", out, 4, 4)
+    pos = 84
+    tensor = 0
+
+    def take(n):
+        nonlocal pos
+        data = source[pos:pos + n]
+        if len(data) != n:
+            raise ValueError("truncated v2 overlay")
+        pos += n
+        return data
+
+    def tensors(count, step):
+        nonlocal tensor
+        if not 1 <= step <= 127:
+            raise ValueError("expected quantization steps between 1 and 127")
+        for _ in range(count):
+            if offsets is not None:
+                offsets[tensor] = len(out)
+            tensor += 1
+            header = take(9)
+            out.extend(header)
+            tag, rows, cols = struct.unpack("<BII", header)
+            n = rows * cols
+            if tag == 0:
+                values = np.frombuffer(take(n * 4), "<f4")
+                out.extend(values.astype("<f2").tobytes())
+            elif tag == 1:
+                # Refit each row's scale by least squares after rounding its
+                # integer codes. Use finer steps for the vocoder.
+                scales = np.frombuffer(take(rows * 4), "<f4")
+                w = np.frombuffer(take(n), "i1").reshape(rows, cols).astype(float)
+                q = np.rint(w / step)
+                gain = (w * q).sum(1) / np.maximum(1, (q * q).sum(1))
+                out.extend((scales * gain).astype("<f4").tobytes())
+                out.extend(encode(q.astype("i1").tobytes()))
+            elif tag == 2 and cols % 32 == 0:
+                # Keep the trained INT4 nibbles intact. Log spacing gives
+                # similar relative precision across quiet and loud groups.
+                scales = np.frombuffer(take(n // 16), "<f2").astype(float)
+                if not np.all(np.isfinite(scales) & (scales > 0)):
+                    raise ValueError("expected finite positive INT4 scales")
+                logs = np.log(scales)
+                lo = logs.min()
+                delta = max((logs.max() - lo) / 255, 1e-12)
+                table = np.exp(lo + np.arange(256) * delta)
+                out.extend(table.astype("<f2").tobytes())
+                indices = np.rint((logs - lo) / delta).astype("u1").tobytes()
+                out.extend(encode(indices) if len(indices) >= SCALE_THRESHOLD else indices)
+                out.extend(encode(take(n // 2)))
+            else:
+                raise ValueError(f"unexpected tensor {tag} with shape {rows} x {cols}")
+
+    _, _, enc, dec, _, mels, _, post, _, _, voc = struct.unpack_from("<11I", source, 4)
+    encoder, decoder, vocoder = steps
+    tensors(6 + 16 * enc + 2, encoder)         # embeddings, encoder, norm
+    tensors(3 * 10 + 3 * 2, encoder)           # duration, pitch and energy, projections
+    tensors(9 * dec + 4 * post + 2, decoder)   # decoder, Mel output and PostNet
+    tensors(4 + 9 * voc + 4, vocoder)          # Vocos input, blocks, norm and head
+    struct.pack_into("<I", out, 84, len(out))
+    if speech_only or pos == len(source):
+        return out + bytes(4)
+
+    cuts = CUTS if hashlib.sha256(source[pos:]).hexdigest() == BANK_SHA256 else {}
+    count, = struct.unpack("<I", take(4))
+    out.extend(struct.pack("<I", count))
+    for _ in range(count):
+        header = take(source[pos] + 3)  # id length, id, gender, take
+        out.extend(header)
+        skip, gain = cuts.get((header[1:-2].decode(), *header[-2:]), (0, 0))
+        frames, low, scale = struct.unpack("<Iff", take(12))
+        out.extend(struct.pack("<Iff", frames - skip, low + gain, scale * 255 / 63))
+        mel = np.frombuffer(take(frames * mels), "u1").reshape(frames, mels)[skip:]
+        q = np.rint(mel.astype(float) * (63 / 255)).astype("u1")
+        out.extend(encode(mel_residuals(q), 64))
+    if pos != len(source):
+        raise ValueError("unexpected data after the v2 sound bank")
+    return out
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--speech-only", action="store_true")
+    args = parser.parse_args()
+    if args.input.resolve() == args.output.resolve():
+        parser.error("use a separate output file")
+    original = args.input.read_bytes()
+    packed = pack(original, args.speech_only)
+    args.output.write_bytes(packed)
+    print(f"{len(original):,} -> {len(packed):,} bytes ({1 - len(packed) / len(original):.1%} smaller)")

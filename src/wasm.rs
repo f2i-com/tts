@@ -1374,6 +1374,11 @@ mod ffi {
     pub extern "C" fn tts_alloc(len: usize) -> *mut u8 {
         HOST.with(|h| {
             let mut h = h.borrow_mut();
+            // Recycle a previous model upload for inference once the host
+            // requests a new, much smaller text buffer.
+            if h.scratch_in.capacity() >= 1 << 20 && len < h.scratch_in.capacity() / 4 {
+                h.scratch_in = Vec::new();
+            }
             h.scratch_in.resize(len, 0);
             h.scratch_in.as_mut_ptr()
         })
@@ -2102,15 +2107,25 @@ mod ffi {
     pub extern "C" fn tts_load_overlay(handle: i32, ptr: usize, len: usize) -> i32 {
         HOST.with(|h| {
             let mut h = h.borrow_mut();
-            let bytes = match h.read_bytes(ptr, len) {
-                Ok(b) => b.to_vec(),
-                Err(e) => return h.set_err(e),
+            // Parse directly from tts_alloc's buffer. Keep it valid until
+            // the next allocation, including on errors. Raw ABI callers may
+            // also supply a different address in linear memory.
+            let result = if ptr == h.scratch_in.as_ptr() as usize {
+                if len > h.scratch_in.len() {
+                    return h.set_err("overlay exceeds input buffer");
+                }
+                let input = std::mem::take(&mut h.scratch_in);
+                let result = h.get_inst_mut(handle).and_then(|i| i.load_overlay(&input[..len]));
+                h.scratch_in = input;
+                result
+            } else {
+                let bytes = match h.read_bytes(ptr, len) {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => return h.set_err(e),
+                };
+                h.get_inst_mut(handle).and_then(|i| i.load_overlay(&bytes))
             };
-            let inst = match h.get_inst_mut(handle) {
-                Ok(i) => i,
-                Err(e) => return h.set_err(e),
-            };
-            match inst.load_overlay(&bytes) {
+            match result {
                 Ok(crate::polish::OverlayGender::Male) => 0,
                 Ok(crate::polish::OverlayGender::Female) => 1,
                 Ok(crate::polish::OverlayGender::Any) => 2,

@@ -486,7 +486,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                 let non_falling_tail = c_idx >= 0
                     && (c_idx as usize) < clause_spans.len()
                     && (clause_spans[c_idx as usize].meta.is_yes_no_question
-                        || matches!(clause_spans[c_idx as usize].meta.punc, ',' | ';' | ':' | '·'));
+                        || crate::plan::is_continuation_mark(clause_spans[c_idx as usize].meta.punc));
                 if seg.is_phrase_tail && u > 0.55 {
                     let tail_frac = (u - 0.55) / 0.45;
                     if non_falling_tail {
@@ -788,7 +788,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                 let sf = (pos_b - ex_from) / (1.0 - ex_from).max(0.05);
                 phrase_log -= t_excl_fall * t_fall * sf * sf * expressiveness;
             }
-        } else if matches!(meta.punc, ',' | ';' | ':' | '·') {
+        } else if crate::plan::is_continuation_mark(meta.punc) {
             // continuation: a gentle continuation rise at commas (and a lighter one at minor
             // phrase breaks inside long comma-less clauses).
             if meta.punc == ',' || meta.punc == crate::plan::MINOR_BREAK {

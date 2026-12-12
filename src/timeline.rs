@@ -175,10 +175,10 @@ fn peek_adjacent_vowel_spec(flat: &[Flat], idx: usize) -> &'static Spec {
 }
 
 /// Small deterministic random source for the natural unevenness of speech.
-struct Rng(u32);
+pub(crate) struct Rng(u32);
 
 impl Rng {
-    fn new(seed: u32, text: &str) -> Rng {
+    pub(crate) fn new(seed: u32, text: &str) -> Rng {
         // FNV-1a over the text, mixed with the seed
         let mut h: u32 = 0x811c_9dc5 ^ seed.wrapping_mul(0x9e37_79b9);
         for b in text.bytes() {
@@ -187,7 +187,7 @@ impl Rng {
         Rng(h | 1)
     }
 
-    fn uniform(&mut self) -> f64 {
+    pub(crate) fn uniform(&mut self) -> f64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -1473,6 +1473,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             if run_on { 55.0 } else { 105.0 }
         } else if clause.punc == ';' || clause.punc == ':' {
             140.0
+        } else if clause.punc == '…' && ci + 1 < n_clauses {
+            425.0
         } else if ci == n_clauses - 1 {
             95.0
         } else {

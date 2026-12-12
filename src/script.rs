@@ -956,7 +956,7 @@ pub fn parse_script_with_voices(
     cues
 }
 
-fn render_inhale_cue(duration_ms: f64, intensity: f64, cfg: &VoiceConfig) -> (Vec<f32>, Vec<Frame>) {
+pub(crate) fn render_inhale_cue(duration_ms: f64, intensity: f64, cfg: &VoiceConfig) -> (Vec<f32>, Vec<Frame>) {
     let n_f = ((duration_ms / FRAME_MS).round() as usize).max(4);
     let mut frames = Vec::with_capacity(n_f);
     let female = cfg.gender == Gender::Female;
@@ -1083,6 +1083,13 @@ fn smooth_edges(pcm: &mut [f32]) {
     }
 }
 
+// The planner also supplies an implicit full stop for an unfinished cue.
+// Only an actual sentence mark should pause speech across an inline tag.
+fn script_stop(mut edge: impl Iterator<Item = char>) -> Option<char> {
+    edge.find(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .filter(|c| matches!(c, '.' | '?' | '!' | '…'))
+}
+
 /// Synthesizes a slice of [`ScriptCue`]s into one unified [`ScriptedSpeech`] utterance.
 pub fn synthesize_cues(
     cues: &[ScriptCue],
@@ -1108,12 +1115,16 @@ pub fn synthesize_cues_with_neural(
 
     let mut prev_voice_sig: Option<(Gender, i32, String)> = None;
     let mut prev_was_pause = false;
+    // Defer a possible sentence break until another spoken cue follows.
+    let mut neural_tail: Option<(VoiceConfig, Option<char>, f64)> = None;
     // how many sounds that are not words came before: no two laughs of a script are the same
     let mut vocal_takes = 0u32;
 
     for cue in cues {
         let start_sec = all_samples.len() as f64 / SAMPLE_RATE as f64;
         let word_offset = all_words.len() as i32;
+        // Any intervening pause, breath, song, or sound owns the transition.
+        let previous_tail = neural_tail.take();
 
         match cue {
             ScriptCue::Pause { duration_ms } => {
@@ -1152,6 +1163,14 @@ pub fn synthesize_cues_with_neural(
                 config,
                 voice_label,
             } => {
+                let plan = plan::build_plan(text, lex);
+                if plan.is_empty() {
+                    // Tags may leave a punctuation-only cue, e.g. "Hi[reset]. [happy]Hello".
+                    neural_tail = previous_tail.map(|(cfg, stop, seconds)| {
+                        (cfg, stop.or_else(|| script_stop(plan.normalized.chars())), seconds)
+                    });
+                    continue;
+                }
                 let mut cfg = (**config).clone();
                 cfg.sanitize();
                 let sig = (
@@ -1159,6 +1178,7 @@ pub fn synthesize_cues_with_neural(
                     (cfg.tract_length_cm * 20.0).round() as i32,
                     voice_label.clone(),
                 );
+                let mut carried_seconds = 0.0;
                 // Insert a natural conversational turn-taking beat (135 ms) when switching
                 // between different speakers unless an explicit pause preceded this cue.
                 if let Some(psig) = &prev_voice_sig {
@@ -1170,15 +1190,26 @@ pub fn synthesize_cues_with_neural(
                         }
                         all_samples.extend_from_slice(&gap_pcm);
                         all_frames.extend(gap_frs);
+                    } else if *psig == sig && !cfg.whisper {
+                        if let Some((prev, stop, seconds)) = previous_tail {
+                            if let Some(mark) = stop.or_else(|| script_stop(plan.normalized.chars())) {
+                                let offset = all_samples.len();
+                                crate::neural::delivery::append_gap(
+                                    &mut all_samples, &mut all_frames, &prev, mark, seconds, 0.0,
+                                );
+                                // A breath belongs to the speaker who just finished.
+                                for sample in &mut all_samples[offset..] {
+                                    *sample *= prev.volume as f32;
+                                }
+                            } else {
+                                carried_seconds = seconds;
+                            }
+                        }
                     }
                 }
                 prev_voice_sig = Some(sig);
                 prev_was_pause = false;
 
-                let plan = plan::build_plan(text, lex);
-                if plan.is_empty() {
-                    continue;
-                }
                 let seg_start = all_samples.len() as f64 / SAMPLE_RATE as f64;
                 let (mut pcm, mut frs, cue_words) = if let Some(nv) = neural.filter(|_| !cfg.whisper) {
                     let sp = nv.synthesize(&plan, &cfg);
@@ -1215,8 +1246,6 @@ pub fn synthesize_cues_with_neural(
                     w.end += seg_start;
                     all_words.push(w);
                 }
-                text_parts.push(plan.normalized);
-                ipa_parts.push(plan.ipa);
                 all_samples.extend_from_slice(&pcm);
                 all_frames.extend(frs);
 
@@ -1231,6 +1260,21 @@ pub fn synthesize_cues_with_neural(
                     singing: false,
                     sound: None,
                 });
+                if neural.is_some() && !cfg.whisper {
+                    // Use only the last sentence in a multi-sentence cue. Across
+                    // mid-sentence tags, accumulate time at the original speech rate.
+                    let prefix = &plan.clauses[..plan.clauses.len() - 1];
+                    let seconds = if let Some(last) = prefix.iter().rposition(|c| !c.is_continuation()) {
+                        let first = prefix[..=last].iter().map(|c| c.words.len()).sum::<usize>();
+                        let start = all_words.get(word_offset as usize + first).map_or(seg_start, |w| w.start);
+                        (seg_end - start) * cfg.speed
+                    } else {
+                        carried_seconds + (seg_end - seg_start) * cfg.speed
+                    };
+                    neural_tail = Some((cfg, script_stop(plan.normalized.chars().rev()), seconds));
+                }
+                text_parts.push(plan.normalized);
+                ipa_parts.push(plan.ipa);
             }
             ScriptCue::Vocal {
                 sound,
@@ -1401,5 +1445,64 @@ pub fn synthesize_cues_with_neural(
             frames: all_frames,
         },
         segments,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neural_style_changes_keep_sentence_breaks_but_never_duplicate_explicit_gaps() {
+        let path = std::path::Path::new("overlays/neural.ttsn");
+        if !path.exists() {
+            return;
+        }
+        let mut tts = crate::TTS::new(VoiceConfig::female());
+        tts.load_overlay(&std::fs::read(path).unwrap()).unwrap();
+        let gap_ms = |line: &str| {
+            let out = tts.speak_script(line);
+            assert_eq!(out.segments.len(), 2, "{line}");
+            assert_eq!(out.speech.samples.len(), out.speech.frames.len() * SAMPLES_PER_FRAME);
+            ((out.segments[1].start - out.segments[0].end) * 1000.0).round() as usize
+        };
+        let sentence = gap_ms("[female] Wait. [happy] Really? [reset]");
+        assert!(sentence > 80);
+        assert_eq!(gap_ms("Wait [reset]. [happy] Really?"), sentence);
+        assert!(gap_ms("Wait [reset]! Really?") > 80);
+        assert!(gap_ms("Wait… [reset] Really?") > sentence);
+        assert_eq!(gap_ms("Wait [happy] here."), 0);
+        assert_eq!(gap_ms("Wait! [pause=100ms] Really?"), 100);
+        assert_eq!(gap_ms("Wait! [male] Really?"), 135);
+        assert_eq!(gap_ms("Wait! [laugh]"), 0);
+        let single = tts.speak_script("[female] Wait! [reset]");
+        assert!((single.segments[0].end - single.speech.duration()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn neural_break_uses_the_previous_cues_breath_and_volume() {
+        let path = std::path::Path::new("overlays/neural.ttsn");
+        if !path.exists() {
+            return;
+        }
+        let mut tts = crate::TTS::new(VoiceConfig::female());
+        tts.load_overlay(&std::fs::read(path).unwrap()).unwrap();
+        let breath = |volume| {
+            let line = format!(
+                "[volume={volume}, breaths=1] The sun had already gone down by the time they reached the river. [reset] Nobody said a word."
+            );
+            let out = tts.speak_script(&line);
+            let first = (out.segments[0].end * FRAME_RATE as f64).round() as usize;
+            let end = (out.segments[1].start * FRAME_RATE as f64).round() as usize;
+            assert!(end - first >= 30);
+            for i in first..end {
+                assert_eq!(out.speech.frames[i].word, -1);
+                assert!((out.speech.frames[i].t_sec - i as f64 * FRAME_SEC).abs() < 1e-9);
+            }
+            out.speech.samples[first * SAMPLES_PER_FRAME..end * SAMPLES_PER_FRAME]
+                .iter().any(|x| x.abs() > 0.0001)
+        };
+        assert!(breath(1));
+        assert!(!breath(0));
     }
 }
