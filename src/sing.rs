@@ -1733,6 +1733,7 @@ fn rasterize_singing_frames(
                 t_sec: seg_cursor,
                 clause_idx: 0,
                 micro_f0: 0.0,
+                source_pitch_offset_hz: 0.,
                 f0: cfg.pitch_hz,
                 f1,
                 f2,

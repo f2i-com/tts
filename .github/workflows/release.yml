@@ -43,8 +43,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts pkg/neural-speech.ttsn tts-demo-site.zip"
-          for f in overlays/neural.ttsn overlays/male.ttso overlays/female.ttso; do
+          ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts tts-demo-site.zip"
+          ASSETS="$ASSETS overlays/neural.ttsn pkg/neural-speech.ttsn"
+          for f in overlays/male.ttso overlays/female.ttso overlays/tract.ttso demo/audio/demo_male_5mb.wav demo/audio/demo_female_5mb.wav demo/audio/demo_dialogue_5mb.wav; do
             if [ -f "$f" ]; then ASSETS="$ASSETS $f"; fi
           done
           if gh release view "$TAG" >/dev/null 2>&1; then

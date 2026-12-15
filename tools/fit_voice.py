@@ -40,8 +40,8 @@ import eval as E  # noqa: E402
 
 TONE_HZ = [125.0, 250.0, 500.0, 1000.0, 1500.0, 2200.0, 3000.0, 4000.0, 5500.0, 8000.0]
 DEFAULTS = {
-    "male": {"pitchHz": 110.0, "tractLengthCm": 17.5, "speed": 1.0, "expressiveness": 1.0},
-    "female": {"pitchHz": 208.0, "tractLengthCm": 13.9, "speed": 1.0, "expressiveness": 1.06},
+    "male": {"pitchHz": 98.0, "tractLengthCm": 17.55, "speed": 1.0, "expressiveness": 1.21},
+    "female": {"pitchHz": 190.5, "tractLengthCm": 14.2, "speed": 1.0, "expressiveness": 1.17},
 }
 
 

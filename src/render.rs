@@ -3,14 +3,26 @@
 //! Signal path per sample:
 //!  1. Glottal source — solved Liljencrants-Fant (LF) flow-derivative wavetables
 //!     (modal / warm / lax closures) blended by an open-quotient control, with flutter,
-//!     vibrato, jitter, shimmer and optional sub-harmonic creak.
+//!     vibrato, jitter, shimmer and optional sub-harmonic creak. Detailed speech
+//!     blends in a learned closure-aligned derivative and its integrated flow.
 //!  2. Turbulence — warm aspiration (/h/, voice-onset time) and pitch-synchronous
 //!     glottal-chink air (harmonic + noise model).
-//!  3. Nasal coupling — a nasal pole-zero pair ahead of the oral formants (murmurs of
-//!     /m n ng/ and nasalized vowels).
-//!  4. Oral tract — F1..F5 cascade with open-phase F1 damping, a piriform-fossa notch,
+//!  3. Nasal coupling — a pole-zero pair ahead of the oral formants and a parallel
+//!     radiation path for /m n ng/ when the mouth closes.
+//!  4. Oral tract — F1..F5 cascade with open-phase F1/F2 damping, a piriform-fossa notch,
 //!     lip radiation and a parallel F2/F3 presence tap, then a soft tissue roll-off.
 //!  5. Chest body resonator, voice bar, and frication / burst noise shaped at the lips.
+
+pub(crate) mod conversation;
+mod cycles;
+mod delivery;
+mod drive;
+mod fold_context;
+mod phonation;
+mod source;
+mod sustain;
+mod tract_filter;
+mod vibration;
 
 use crate::config::{Gender, VoiceConfig, TONE_BANDS, TONE_BANDS_HZ};
 use crate::folds::{Drive, Folds, Larynx, Voicing};
@@ -38,21 +50,69 @@ pub(crate) fn formant_sharpness(female: bool) -> (f64, f64) {
     (crate::tune("bw2", if female { 0.82 } else { 0.64 }), crate::tune("bw3", if female { 0.6 } else { 0.5 }))
 }
 
+/// The frequency and bandwidth of F4 and F5 before articulation.
+pub(crate) fn upper_formants(cfg: &VoiceConfig) -> [(f64, f64); 2] {
+    let female = cfg.gender == Gender::Female;
+    let formant_scale = cfg.tract_scale();
+    // Higher laryngeal formants: F4 (coarticulated per frame) and F5 (fixed).
+    // A man's voice has a cluster of three resonances between about 3.3 and 4.5 kHz (it
+    // is what gives a real voice its "presence"); measured against a real speaker this
+    // cut the mismatch of the voiced spectrum from 8 dB to 3 dB. Women's upper formants
+    // are spread wider and the third one falls above the band that matters.
+    let f4_base = clamp(
+        if female { 3960.0 } else { 3451.0 } * (1.0 + (formant_scale - 1.0) * 0.78) * cfg.formants[3],
+        2600.0,
+        5150.0,
+    );
+    let b4_hz = if female { 310.0 } else { 200.0 } * formant_scale;
+    let f5_hz = clamp(
+        if female { 5060.0 } else { 3941.0 } * (1.0 + (formant_scale - 1.0) * 0.72) * cfg.formants[4],
+        3450.0,
+        6400.0,
+    );
+    let b5_hz = if female { 450.0 } else { 260.0 } * formant_scale;
+    [(f4_base, b4_hz), (f5_hz, b5_hz)]
+}
+
+/// Shift the fourth resonance with tongue position and pitch excursion.
+pub(crate) fn fourth_formant(base: f64, f2: f64, pitch_excursion: f64) -> f64 {
+    clamp(
+        base * (1.0 + 0.035 * ((f2 - 1450.0) * 0.001) + 0.020 * pitch_excursion),
+        2550.0,
+        5050.0,
+    )
+}
+
+/// Tongue constriction dissipates energy in front vowels. Follow the
+/// moving resonances so the loss eases off as F3 falls into an /r/.
+fn front_loss(f2: f64, f3: f64) -> f64 {
+    clamp((f2 - 1450.) / 650., 0., 1.) * clamp((f3 - 2100.) / 500., 0., 1.)
+}
+
+#[test]
+fn front_loss_follows_the_two_resonances() {
+    assert_eq!(front_loss(1100., 2600.), 0.);
+    assert_eq!(front_loss(2000., 1900.), 0.);
+    assert_eq!(front_loss(2400., 3200.), 1.);
+    assert!((front_loss(1775., 2350.) - 0.25).abs() < 1e-12);
+}
+
 /// Level of the voice bar (voicing heard through a closed mouth), about 17 dB below vowels.
 const VOICE_BAR_MIX: f64 = 0.06;
 const UG_MASK: usize = UG_SIZE - 1;
 
 /// Harmonic counts of the band-limited copies of each glottal pulse. At render time the
 /// richest copy whose top harmonic stays below Nyquist is used, so the source never aliases.
-/// The pitch stays within 55-520 Hz, which needs between 200 and 21 harmonics: richer or
-/// poorer copies would never be played.
-const MIP_HARMONICS: [usize; 10] = [161, 128, 102, 81, 64, 51, 40, 32, 25, 20];
+/// Singing and pitch bends can take the oscillator up to 980 Hz.
+const MIP_HARMONICS: [usize; 13] = [161, 128, 102, 81, 64, 51, 40, 32, 25, 20, 16, 13, 11];
 const MIP_LEVELS: usize = MIP_HARMONICS.len();
 
 struct GlottalTables {
     /// `MIP_LEVELS` consecutive tables of `UG_SIZE` samples each.
     eg_warm: Vec<f32>,
     eg_lax: Vec<f32>,
+    warm_flow: Vec<f32>,
+    lax_flow: Vec<f32>,
     ug_body: Vec<f32>,
 }
 
@@ -78,8 +138,8 @@ fn closure_return(step: usize) -> f64 {
     0.030 - 0.024 * step as f64 / (CLOSURE_STEPS - 1) as f64
 }
 
-/// How many closing sharpnesses are kept ready at once (a table is 180 KB, a full row
-/// 5.6 MB).
+/// How many closing sharpnesses are kept ready at once (14 arrays of 4096 floats per
+/// open quotient, built lazily).
 const ROWS_KEPT: usize = 3;
 
 /// The modal pulses for one closing sharpness: one per open quotient, built on first use. A
@@ -335,12 +395,17 @@ fn build_solved_lf_tables(deriv: &mut [f32], mut flow: Option<&mut [f32]>, tp: f
     }
 }
 
+fn pitch_semitones(hz: f64, inv_base: f64) -> f64 {
+    clamp(12.0 * (hz * inv_base).log2(), -8.0, 8.0)
+}
+
 fn glottal_tables() -> &'static GlottalTables {
     static TABLES: OnceLock<GlottalTables> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut eg_warm = vec![0.0f32; UG_SIZE];
         let mut eg_lax = vec![0.0f32; UG_SIZE];
         let mut warm_flow = vec![0.0f32; UG_SIZE];
+        let mut lax_flow = vec![0.0f32; UG_SIZE];
 
         // Warm conversational closure / soft breathy closure (the clear modal pulse depends
         // on the voice: see `modal_table`).
@@ -356,7 +421,7 @@ fn glottal_tables() -> &'static GlottalTables {
         );
         build_solved_lf_tables(
             &mut eg_lax,
-            None,
+            Some(&mut lax_flow),
             if tp_r > 0.5 { (tp_r + 0.03).min(0.89) * lax_te } else { 0.49 },
             lax_te,
             crate::tune("lax_return", 0.110),
@@ -379,6 +444,8 @@ fn glottal_tables() -> &'static GlottalTables {
         GlottalTables {
             eg_warm: mip_chain(&eg_warm),
             eg_lax: mip_chain(&eg_lax),
+            warm_flow,
+            lax_flow,
             ug_body,
         }
     })
@@ -535,9 +602,13 @@ struct State {
     cyc_shape: f64,
     /// Memory of the closing-edge shelf on the voiced source (x1, x2, y1, y2).
     edge: [f64; 4],
-    /// One-pole/one-zero spectral tilt state on the voiced glottal source, plus smoothed cycle gain.
+    /// One-pole/one-zero spectral tilt state on the voiced glottal source.
     tilt_x: f64,
     tilt_y: f64,
+    /// Harmonic softening and glottal air bandpass histories.
+    soften: [f64; 2],
+    leak: [f64; 2],
+    /// Smoothed cycle gain.
     cur_cyc_gain: f64,
     /// The simulated folds (the `folds` setting) and the running mean of their flow.
     fold: Voicing,
@@ -638,6 +709,8 @@ impl State {
             edge: [0.0; 4],
             tilt_x: 0.0,
             tilt_y: 0.0,
+            soften: [0.0; 2],
+            leak: [0.0; 2],
             cur_cyc_gain: 1.0,
             fold: Voicing::default(),
             fold_flow_mean: 0.0,
@@ -717,9 +790,23 @@ impl State {
         }
     }
 
+    fn clear_frication(&mut self) {
+        self.fr1_x1 = 0.;
+        self.fr1_x2 = 0.;
+        self.fr2_x1 = 0.;
+        self.fr2_x2 = 0.;
+        self.fr1_y1 = 0.;
+        self.fr1_y2 = 0.;
+        self.fr2_y1 = 0.;
+        self.fr2_y2 = 0.;
+        self.hp = [[0.; 4]; 2];
+        self.flp = [[0.; 2]; 2];
+    }
+
     #[inline]
     fn voiced_is_silent(&self, tone_eq_n: usize) -> bool {
         let e = self.tilt_y.abs()
+            + self.soften[0].abs() + self.soften[1].abs()
             + self.edge[2].abs()
             + self.edge[3].abs()
             + self.nm1_1.abs()
@@ -777,6 +864,8 @@ impl State {
     fn clear_voiced(&mut self) {
         self.tilt_x = 0.0;
         self.tilt_y = 0.0;
+        self.soften = [0.0; 2];
+        self.leak = [0.0; 2];
         self.edge = [0.0; 4];
         self.nm1_1 = 0.0;
         self.nm1_2 = 0.0;
@@ -967,6 +1056,10 @@ fn xorshift(mut x: u32) -> u32 {
 /// measured loudness of every frame back into `Frame::rms` (useful for lip-sync).
 pub struct Renderer {
     frames: Vec<Frame>,
+    motion: Vec<source::Motion>,
+    source_mix: f64,
+    detail: Option<tract_filter::Filter>,
+    phonation: Option<Box<phonation::Source>>,
     frame_idx: usize,
     tail_frames_left: u32,
     done: bool,
@@ -1045,6 +1138,7 @@ fn silent_tail_frame(base_ref_f0: f64) -> Frame {
         t_sec: 0.0,
         clause_idx: -1,
         micro_f0: 0.0,
+        source_pitch_offset_hz: 0.,
         f0: base_ref_f0 * 0.92,
         f1: 500.0,
         f2: 1480.0,
@@ -1089,12 +1183,37 @@ fn silent_tail_frame(base_ref_f0: f64) -> Frame {
 }
 
 impl Renderer {
+    /// Only physical speech gets the learnt drive. Songs and vocal effects
+    /// supply their own source envelopes to the general frame renderer.
+    pub(crate) fn speech(frames: Vec<Frame>, cfg: &VoiceConfig) -> Renderer {
+        let mut renderer = Self::new(frames, cfg);
+        renderer.motion = source::contour(&mut renderer.frames, cfg);
+        if !renderer.motion.is_empty() {
+            renderer.source_mix = cfg.expressiveness.clamp(0.0, 1.0);
+            if cfg.tract_detail > 0.0 {
+                sustain::apply(&renderer.frames, &mut renderer.motion, cfg);
+                delivery::apply(&renderer.frames, &mut renderer.motion, cfg);
+                drive::apply(&mut renderer.frames, &mut renderer.motion, cfg);
+                vibration::apply(&renderer.frames, &mut renderer.motion, cfg);
+                renderer.detail = Some(tract_filter::Filter::new(cfg));
+                // Carry the actual pitch gesture through scripts and into
+                // harmonic processing. Keep the neural inputs as trained.
+                for (f, m) in renderer.frames.iter_mut().zip(&renderer.motion) {
+                    f.source_pitch_offset_hz = m.pitch_offset_hz;
+                }
+                if !cfg.folds {
+                    renderer.phonation = Some(Box::new(phonation::Source::new(cfg, &renderer)));
+                }
+            }
+        }
+        renderer
+    }
+
     pub fn new(frames: Vec<Frame>, cfg: &VoiceConfig) -> Renderer {
         let fs = SAMPLE_RATE as f64;
         let inv_fs = 1.0 / fs;
         let female = cfg.gender == Gender::Female;
-        let tract_cm = clamp(cfg.tract_length_cm, 12.2, 21.5);
-        let formant_scale = 17.5 / tract_cm;
+        let formant_scale = cfg.tract_scale();
         let f1_scale = 1.0 + (formant_scale - 1.0) * if female { 0.88 } else { 0.75 };
 
         let breathiness = clamp(cfg.breathiness, 0.0, 0.85);
@@ -1104,23 +1223,7 @@ impl Renderer {
         let vibrato = clamp(cfg.vibrato, 0.0, 1.0);
         let base_ref_f0 = cfg.pitch_hz;
 
-        // Higher laryngeal formants: F4 (coarticulated per frame) and F5 (fixed).
-        // A man's voice has a cluster of three resonances between about 3.3 and 4.5 kHz (it
-        // is what gives a real voice its "presence"); measured against a real speaker this
-        // cut the mismatch of the voiced spectrum from 8 dB to 3 dB. Women's upper formants
-        // are spread wider and the third one falls above the band that matters.
-        let f4_base = clamp(
-            if female { 3960.0 } else { 3451.0 } * (1.0 + (formant_scale - 1.0) * 0.78) * cfg.formants[3],
-            2600.0,
-            5150.0,
-        );
-        let b4_hz = if female { 310.0 } else { 200.0 } * formant_scale;
-        let f5_hz = clamp(
-            if female { 5060.0 } else { 3941.0 } * (1.0 + (formant_scale - 1.0) * 0.72) * cfg.formants[4],
-            3450.0,
-            6400.0,
-        );
-        let b5_hz = if female { 450.0 } else { 260.0 } * formant_scale;
+        let [(f4_base, b4_hz), (f5_hz, b5_hz)] = upper_formants(cfg);
         let f6_hz = if female { 0.0 } else { 4489.0 } * (1.0 + (formant_scale - 1.0) * 0.72) * cfg.formants[4];
         let r6 = (-PI * 380.0 * formant_scale * inv_fs).exp();
         let b6c = 2.0 * r6 * (TAU * f6_hz * inv_fs).cos();
@@ -1255,6 +1358,10 @@ impl Renderer {
 
         Renderer {
             frames,
+            motion: Vec::new(),
+            source_mix: 0.0,
+            detail: None,
+            phonation: None,
             frame_idx: 0,
             tail_frames_left: 2,
             done,
@@ -1396,8 +1503,29 @@ impl Renderer {
         let room_on = self.room_on;
         // The airway below the glottis (`subglottal`): while the folds are open it loads the
         // tract, damping the first resonance and raising it a little for part of every cycle.
+        let mix = self.source_mix;
+        let calibrated = mix > 0.0;
+        // Keep a small leak between openings and concentrate the extra
+        // high-frequency air near peak flow. Fade with the tract filter.
+        let leak_mix = self.detail.as_ref().map_or(0., |filter| {
+            (f64::from(filter.mix) * if self.is_female { 2.8 } else { 1.8 }).min(1.)
+        });
+        // Blend only part of the change into F1 and the subglottal
+        // filters so the pulse still has a clear low-frequency core.
+        let coupling = 0.30 * leak_mix * mix;
+        let leak_floor = if self.is_female { 0.31 } else { 0.25 };
+        let leak_scale = if self.is_female { 1.08 } else { 1.16 };
+        // Change the correlation of pitch and level smoothly while
+        // keeping the variance of each walk constant.
+        let jitter_share = (1.0 - mix * mix).sqrt();
         let subglottal = self.subglottal;
-        let sti_bw = 400.0 * subglottal;
+        // Scaling both feedback terms also shifts F1 up on each pulse.
+        // Move most of that damping into the open-phase bandwidth, where
+        // it can dissipate energy with much less pitch-dependent colour.
+        let legacy_damp = if self.is_female { 0.012 } else { 0.008 };
+        let (loss, extra_bw) = if self.is_female { (0.016, 65.0) } else { (0.009, 75.0) };
+        let open_trach_damp = (1.0 - mix) * legacy_damp + mix * (loss * subglottal).min(legacy_damp);
+        let sti_bw = (400.0 + mix * extra_bw) * subglottal;
         let sti_f1 = 0.08 * subglottal;
         // A stop release: the noise starts at once (not as a 5 ms ramp) behind a short
         // pressure pulse.
@@ -1474,7 +1602,11 @@ impl Renderer {
         let flutter_scale = crate::tune("flutter", 0.28);
         let oq_mod_scale = crate::tune("oq_mod", 1.0);
         let effort_tilt = crate::tune("effort_tilt", -0.010);
-        let cyc_shape_sd = crate::tune("cyc_shape", 0.02);
+        // Trade some steady hiss for periodic pressure at closure. Fade
+        // both the air change and LF shape variation with tract detail.
+        let texture_mix = if self.phonation.is_some() { (1.5 * leak_mix).min(1.) } else { 0. };
+        let jet_gain = 0.18 - 0.029 * texture_mix;
+        let cyc_shape_sd = crate::tune("cyc_shape", 0.02 + 0.025 * texture_mix);
         let seal_lp = crate::tune("seal_lp", 1.0);
         let fric_mix = crate::tune(
             "fric_mix",
@@ -1524,6 +1656,12 @@ impl Renderer {
         let upper_gain = self.upper_gain;
         let upper_hp = self.upper_hp;
         let top_gain = self.top_gain;
+        // Unity-peak bandpass centred on the excess harmonics (Q = 1.25).
+        let (sin, cos) = (TAU * 2450.0 * inv_fs).sin_cos();
+        let alpha = sin / (2.0 * 1.25);
+        let soft_b = alpha / (1.0 + alpha);
+        let soft_a1 = -2.0 * cos / (1.0 + alpha);
+        let soft_a2 = (1.0 - alpha) / (1.0 + alpha);
         let (top_b0, top_a1, top_a2) = self.top_hp;
         let (pir_b1, pir_b2, pir_a1, pir_a2, pir_norm) =
             (self.pir_b1, self.pir_b2, self.pir_a1, self.pir_a2, self.pir_norm);
@@ -1540,7 +1678,11 @@ impl Renderer {
         let tone_eq = &self.tone_eq[..self.tone_eq_n];
         let tone_eq_n = self.tone_eq_n;
         let ug_body: &[f32; UG_SIZE] = ug_body.try_into().unwrap();
+        let warm_flow: &[f32; UG_SIZE] = tables.warm_flow.as_slice().try_into().unwrap();
+        let lax_flow: &[f32; UG_SIZE] = tables.lax_flow.as_slice().try_into().unwrap();
         let f4_base = self.f4_base;
+        // Anchor the two narrow closure bands to vocal tract length.
+        let contact_width = (11.35 - 0.00062 * (f4_base - 3600.)).clamp(10.5, 12.);
         let r4 = (-PI * self.b4_hz * inv_fs).exp();
         let c4c = -r4 * r4;
         let base_ref_f0 = self.base_ref_f0;
@@ -1572,6 +1714,13 @@ impl Renderer {
                 break;
             };
 
+            let drive = self.motion.get(fi).copied().unwrap_or_default();
+            let next_drive = self.motion.get(fi + 1).copied().unwrap_or_default();
+            let [cur_av, cur_avb, cur_ah, cur_af] = drive.levels(f_cur);
+            let [next_av, next_avb, next_ah, next_af] = next_drive.levels(f_next);
+            let [excite, next_excite] = self.phonation.as_mut().map_or([[0.; 6]; 2], |source| {
+                source.advance(&self.frames, &self.motion, fi)
+            });
             let burst_onset = f_cur.is_burst && !s.prev_burst;
             s.prev_burst = f_cur.is_burst;
             let is_sib = matches!(f_cur.phone, Ph::S | Ph::Z | Ph::SH | Ph::ZH | Ph::CH | Ph::JH);
@@ -1581,21 +1730,24 @@ impl Renderer {
                 1.0
             };
             let click_place = if matches!(f_cur.phone, Ph::P | Ph::B) { crate::tune("pb_click", 1.0) } else { 1.0 };
-            let mut release_click = if burst_onset { transient * click_place * f_cur.af.max(f_next.af) } else { 0.0 };
+            let mut release_click = if burst_onset { transient * click_place * cur_af.max(next_af) } else { 0.0 };
             let into_burst = f_next.is_burst && !f_cur.is_burst;
             let room_quiet = !room_on || self.room.level * self.room.wet < 2e-6;
-            let voice_off = f_cur.av < 0.0004 && f_next.av < 0.0004 && f_cur.avb < 0.0004 && f_next.avb < 0.0004;
+            let voice_off = cur_av < 0.0004 && next_av < 0.0004 && cur_avb < 0.0004 && next_avb < 0.0004;
             if voice_off {
-                // Start the next voiced stretch from the quiet open onset (u = 0) even if the
-                // room tail is still dying away across a pause or voiceless consonant.
-                s.glot_phase = 0.0;
+                // A voiceless consonant still gives the next pulse one
+                // frame of lead-in, even while room reflections decay.
+                s.glot_phase = 0.;
+                if let Some(source) = &mut self.phonation {
+                    source.cycle.clear();
+                }
             }
             let is_silent_frame = room_quiet
                 && voice_off
-                && f_cur.ah < 0.0004
-                && f_next.ah < 0.0004
-                && f_cur.af < 0.0004
-                && f_next.af < 0.0004
+                && cur_ah < 0.0004
+                && next_ah < 0.0004
+                && cur_af < 0.0004
+                && next_af < 0.0004
                 && f_cur.tone < 0.0004
                 && f_next.tone < 0.0004
                 && s.y1_1.abs() < 0.0001
@@ -1606,6 +1758,21 @@ impl Renderer {
                 && s.nm1_1.abs() < 0.0001
                 && s.dc_y1.abs() < 0.0001;
             if is_silent_frame {
+                // The silent fast path bypasses the filters. Drain the old
+                // histories here so a later vowel cannot revive their tails.
+                s.clear_frication();
+                s.clear_voiced();
+                s.dc_x1 = 0.;
+                s.dc_y1 = 0.;
+                s.asp_lp = 0.;
+                s.asp_lp2 = 0.;
+                s.hnm_lp = 0.;
+                s.hnm_prev = 0.;
+                s.fold = Voicing::default();
+                s.fold_flow_mean = 0.;
+                if let Some(detail) = &mut self.detail {
+                    detail.reset();
+                }
                 out[write_idx..write_idx + SAMPLES_PER_FRAME].fill(0.0);
                 write_idx += SAMPLES_PER_FRAME;
                 if is_real_frame {
@@ -1614,17 +1781,33 @@ impl Renderer {
                 continue;
             }
 
-            let cur_stress = f_cur.stress;
-            let (cur_fric_g1, cur_fric_g2) = (f_cur.fric_g1, f_cur.fric_g2);
+            let stress_offset = |f: &Frame| if f.stress == 1 { -0.08 } else { 0.09 };
+            // A vowel has placeholder noise poles. Use the neighbouring
+            // constriction's frequencies while its jet builds or subsides.
+            let noise = |f: &Frame| f.fric_g1 != 0.0 || f.fric_g2 != 0.0;
+            let fr_from = if noise(f_cur) { f_cur } else { f_next };
+            let fr_to = if noise(f_next) { f_next } else { f_cur };
+
+            // Keep the small learned movement private to the resonators.
+            // Apply it before checking whether coefficients can be reused.
+            let resonances = |f: &Frame, m: source::Motion| {
+                let [a, b, c] = m.formant_offset_hz;
+                [f.f1 + f64::from(a), f.f2 + f64::from(b), f.f3 + f64::from(c)]
+            };
+            let cur_hz = resonances(f_cur, drive);
+            let next_hz = resonances(f_next, next_drive);
 
             // Track whether formant/frication parameters vary across substeps of this frame
             // so steady plateaus reuse exp()/cos() coefficients across substeps 1..n_substeps.
-            let same_f1 = f_cur.f1 == f_next.f1 && f_cur.b1 == f_next.b1;
-            let same_f2 = same_f1 && f_cur.f2 == f_next.f2 && f_cur.b2 == f_next.b2;
-            let same_f3 = same_f2 && f_cur.f3 == f_next.f3 && f_cur.b3 == f_next.b3;
-            let same_f4 = same_f2 && f_cur.f0 == f_next.f0;
+            let same_f1 = cur_hz[0] == next_hz[0] && f_cur.b1 == f_next.b1;
+            let same_f2 = same_f1 && cur_hz[1] == next_hz[1] && f_cur.b2 == f_next.b2;
+            let same_f3 = same_f2 && cur_hz[2] == next_hz[2] && f_cur.b3 == f_next.b3;
+            let same_f4 = same_f2 && f_cur.f0 == f_next.f0
+                && drive.pitch_offset_hz == next_drive.pitch_offset_hz;
             let same_nas = f_cur.nasal == f_next.nasal && f_cur.fnz == f_next.fnz;
-            let same_fric_f = f_cur.fric_f1 == f_next.fric_f1
+            let same_fric_f = f_cur.fric_g1 == f_next.fric_g1
+                && f_cur.fric_g2 == f_next.fric_g2
+                && f_cur.fric_f1 == f_next.fric_f1
                 && f_cur.fric_b1 == f_next.fric_b1
                 && f_cur.fric_f2 == f_next.fric_f2
                 && f_cur.fric_b2 == f_next.fric_b2
@@ -1666,14 +1849,20 @@ impl Renderer {
                 let s_base = sub * SUBSTEP_SAMPLES;
                 let alpha = sub as f64 * inv_substeps;
                 let lerp = |a: f64, b: f64| a + (b - a) * alpha;
-                let av = lerp(f_cur.av, f_next.av);
-                let ah = lerp(f_cur.ah, f_next.ah);
-                let avb = lerp(f_cur.avb, f_next.avb);
+                let excitation = |k: usize| leak_mix * lerp(f64::from(excite[k]), f64::from(next_excite[k]));
+                let softness = lerp(f64::from(drive.softness), f64::from(next_drive.softness));
+                let leak_amount = lerp(f64::from(drive.air), f64::from(next_drive.air));
+                let pressure = lerp(f64::from(drive.pressure), f64::from(next_drive.pressure));
+                let firmness = lerp(f64::from(drive.firmness), f64::from(next_drive.firmness));
+                let pitch_offset = lerp(f64::from(drive.pitch_offset_hz), f64::from(next_drive.pitch_offset_hz));
+                let av = lerp(cur_av, next_av);
+                let ah = lerp(cur_ah, next_ah);
+                let avb = lerp(cur_avb, next_avb);
                 // A stop release is an explosion: its noise starts at once, not as a ramp.
                 let af = if into_burst {
-                    f_cur.af + (f_next.af - f_cur.af) * alpha.powf(burst_sharp)
+                    cur_af + (next_af - cur_af) * alpha.powf(burst_sharp)
                 } else {
-                    lerp(f_cur.af, f_next.af)
+                    lerp(cur_af, next_af)
                 };
                 // A whistle is not made by the folds or by turbulence but by the air in the
                 // mouth ringing behind the lips: a nearly pure tone.
@@ -1686,23 +1875,23 @@ impl Renderer {
                     || s.fr2_y1.abs() > 0.0001
                     || s.fr2_y2.abs() > 0.0001;
                 if has_fric && (!fric_coeff_valid || !same_fric_f) {
-                    let fr_f1 = lerp(f_cur.fric_f1, f_next.fric_f1);
-                    let fr_b1 = lerp(f_cur.fric_b1, f_next.fric_b1);
-                    let fr_f2 = lerp(f_cur.fric_f2, f_next.fric_f2);
-                    let fr_b2 = lerp(f_cur.fric_b2, f_next.fric_b2);
+                    let fr_f1 = lerp(fr_from.fric_f1, fr_to.fric_f1);
+                    let fr_b1 = lerp(fr_from.fric_b1, fr_to.fric_b1);
+                    let fr_f2 = lerp(fr_from.fric_f2, fr_to.fric_f2);
+                    let fr_b2 = lerp(fr_from.fric_b2, fr_to.fric_b2);
 
                     rf1 = (-PI * fr_b1 * inv_fs).exp();
                     bf1 = 2.0 * rf1 * (TAU * fr_f1 * inv_fs).cos();
                     cf1 = -rf1 * rf1;
-                    gf1 = (1.0 - rf1) * cur_fric_g1;
+                    gf1 = (1.0 - rf1) * lerp(f_cur.fric_g1, f_next.fric_g1);
 
                     rf2 = (-PI * fr_b2 * inv_fs).exp();
                     bf2 = 2.0 * rf2 * (TAU * fr_f2 * inv_fs).cos();
                     cf2 = -rf2 * rf2;
-                    gf2 = (1.0 - rf2) * cur_fric_g2;
+                    gf2 = (1.0 - rf2) * lerp(f_cur.fric_g2, f_next.fric_g2);
 
                     // 4th-order low cut (two Butterworth-style sections) for the noise.
-                    let hp_hz = lerp(f_cur.fric_hp, f_next.fric_hp);
+                    let hp_hz = lerp(fr_from.fric_hp, fr_to.fric_hp);
                     hp_on = hp_hz > 150.0;
                     if hp_on {
                         (hp_b0, hp_a1, hp_a2) = high_pass(TAU * hp_hz.min(9000.0) * inv_fs, HIGH_PASS_Q);
@@ -1722,12 +1911,17 @@ impl Renderer {
                     } else {
                         None
                     };
+                    if !hp_on {
+                        s.hp = [[0.; 4]; 2];
+                    }
+                    if lp.is_none() {
+                        s.flp = [[0.; 2]; 2];
+                    }
                     fric_coeff_valid = true;
                 } else if !has_fric {
-                    lp = None;
-                }
-                if lp.is_none() {
-                    s.flp = [[0.0; 2]; 2];
+                    // Never replay a preceding consonant's delayed samples.
+                    s.clear_frication();
+                    fric_coeff_valid = false;
                 }
 
                 // Laryngeal micro-flutter, vibrato, jitter and shimmer.
@@ -1750,7 +1944,11 @@ impl Renderer {
                 s.rng = xorshift(s.rng);
                 let r_norm = (s.rng & 0x7fff_ffff) as f64 * 4.65661287e-10 - 0.5;
                 s.jitter_walk = s.jitter_walk * 0.9487 + r_norm * 0.7071 * (0.0035 + roughness * 0.032);
-                s.shimmer_walk = s.shimmer_walk * 0.9487 + r_norm * 0.7071 * (0.015 + roughness * 0.14);
+                // Use the low bits for shimmer so cycle loudness no longer
+                // follows pitch jitter in lockstep. Keep the same RNG sequence.
+                let shimmer = (s.rng & 0xffff) as f64 * (1.0 / 65536.0) - 0.5;
+                let r_amp = jitter_share * r_norm + mix * shimmer;
+                s.shimmer_walk = s.shimmer_walk * 0.9487 + r_amp * 0.7071 * (0.015 + roughness * 0.14);
 
                 let voiced_drive = av > 1e-6 || ah > 1e-6 || avb > 1e-6;
                 if voiced_drive {
@@ -1772,11 +1970,11 @@ impl Renderer {
                     } else {
                         0.0
                     };
-                    let inst_f0 = clamp(f0 * (1.0 + flutter + vib_mod + s.jitter_walk), 50.0, 980.0);
+                    let inst_f0 = clamp((f0 + pitch_offset) * (1.0 + flutter + vib_mod + s.jitter_walk), 50.0, 980.0);
                     let phase_inc = inst_f0 * inv_fs;
                     let creak = lerp(f_cur.creak, f_next.creak);
                     let oq_target = if pitch_oq != 0.0 {
-                        let pitch_st = clamp(12.0 * (f0 * inv_base_ref_f0).log2(), -8.0, 8.0);
+                        let pitch_st = pitch_semitones(f0 + pitch_offset, inv_base_ref_f0);
                         oq_index(oq_base + pitch_oq * pitch_st)
                     } else {
                         oq_index(oq_base)
@@ -1786,6 +1984,9 @@ impl Renderer {
                         if s.glot_phase >= 1.0 {
                             s.glot_phase -= 1.0;
                             s.sub_harm_toggle = -s.sub_harm_toggle;
+                            if let Some(source) = &mut self.phonation {
+                                source.begin_cycle(s_base + i);
+                            }
                             if cyc_jit_sd > 0.0 || cyc_shim_sd > 0.0 || cyc_shape_sd > 0.0 {
                                 let mut draw = || {
                                     let mut g = 0.0;
@@ -1875,9 +2076,9 @@ impl Renderer {
                 }
 
                 let f0 = lerp(f_cur.f0, f_next.f0);
-                let f1 = lerp(f_cur.f1, f_next.f1);
-                let mut f2 = lerp(f_cur.f2, f_next.f2);
-                let mut f3 = lerp(f_cur.f3, f_next.f3);
+                let f1 = lerp(cur_hz[0], next_hz[0]);
+                let mut f2 = lerp(cur_hz[1], next_hz[1]);
+                let mut f3 = lerp(cur_hz[2], next_hz[2]);
                 if f2 < f1 + 170.0 {
                     f2 = f1 + 170.0;
                 }
@@ -1885,6 +2086,10 @@ impl Renderer {
                     f3 = f2 + 210.0;
                 }
 
+                // Pressure and fold tension affect the losses when the
+                // glottis opens. Keep the closed-phase formants unchanged.
+                let effort = (pressure * 2.0 + firmness * 0.32).clamp(-0.8, 0.8);
+                let closure = leak_mix * mix * effort;
                 let sti_w = if sti_bw > 0.0 || sti_f1 > 0.0 { clamp(av / 0.3, 0.0, 1.0) } else { 0.0 };
                 if !voiced_coeff_valid || !same_f1 {
                     let b1 = lerp(f_cur.b1, f_next.b1);
@@ -1894,22 +2099,23 @@ impl Renderer {
                     a1c = 1.0 - b1c - c1c;
                     b1o_valid = false;
                 }
-                if sti_w > 0.0 && !b1o_valid {
+                if sti_w > 0.0 && (!b1o_valid || leak_mix > 0.0) {
                     let b1 = lerp(f_cur.b1, f_next.b1);
-                    let r1o = (-PI * (b1 + sti_bw) * inv_fs).exp();
+                    let r1o = (-PI * (b1 + sti_bw * (1. - 0.25 * closure)) * inv_fs).exp();
                     b1o = 2.0 * r1o * (TAU * f1 * (1.0 + sti_f1) * inv_fs).cos();
                     c1o = -r1o * r1o;
                     b1o_valid = true;
                 }
-                if !voiced_coeff_valid || !same_f2 {
-                    let b2 = lerp(f_cur.b2, f_next.b2) * bw2;
+                // The front cavity loses more energy with a firmer jet.
+                // Recalculate both widths when pressure or either pole changes.
+                if !voiced_coeff_valid || !same_f3 || leak_mix > 0.0 {
+                    let loading = leak_mix * mix * front_loss(f2, f3) * (1.0 + 0.5 * effort);
+                    let b2 = lerp(f_cur.b2, f_next.b2) * bw2 * (1.0 + 0.03 * loading);
                     let r2 = (-PI * b2 * inv_fs).exp();
                     b2c = 2.0 * r2 * (TAU * f2 * inv_fs).cos();
                     c2c = -r2 * r2;
                     a2c = 1.0 - b2c - c2c;
-                }
-                if !voiced_coeff_valid || !same_f3 {
-                    let b3 = lerp(f_cur.b3, f_next.b3) * bw3;
+                    let b3 = lerp(f_cur.b3, f_next.b3) * bw3 * (1.0 + 0.025 * loading);
                     let r3 = (-PI * b3 * inv_fs).exp();
                     b3c = 2.0 * r3 * (TAU * f3 * inv_fs).cos();
                     c3c = -r3 * r3;
@@ -1917,14 +2123,7 @@ impl Renderer {
                 }
                 if !voiced_coeff_valid || !same_f4 {
                     // F4 follows tongue frontness and pitch smoothly at substep rate.
-                    let f4_dyn = clamp(
-                        f4_base
-                            * (1.0
-                                + 0.035 * ((f2 - 1450.0) * 0.001)
-                                + 0.020 * ((f0 - base_ref_f0) * inv_base_ref_f0)),
-                        2550.0,
-                        5050.0,
-                    );
+                    let f4_dyn = fourth_formant(f4_base, f2, (f0 + pitch_offset - base_ref_f0) * inv_base_ref_f0);
                     b4c = 2.0 * r4 * (TAU * f4_dyn * inv_fs).cos();
                     a4c = 1.0 - b4c - c4c;
                 }
@@ -1943,7 +2142,7 @@ impl Renderer {
                 voiced_coeff_valid = true;
 
                 let oral_seal = lerp(f_cur.oral_seal, f_next.oral_seal);
-                let lax = lerp(f_cur.lax, f_next.lax);
+                let lax = lerp(f_cur.lax + f64::from(drive.laxity), f_next.lax + f64::from(next_drive.laxity));
                 let creak = lerp(f_cur.creak, f_next.creak);
 
                 let sin_flt1 = (TAU * s.flt_phase1).sin();
@@ -1958,7 +2157,7 @@ impl Renderer {
                     0.0
                 };
 
-                let inst_f0 = clamp(f0 * (1.0 + flutter + vib_mod + s.jitter_walk), 50.0, 980.0);
+                let inst_f0 = clamp((f0 + pitch_offset) * (1.0 + flutter + vib_mod + s.jitter_walk), 50.0, 980.0);
                 let phase_inc = inst_f0 * inv_fs;
 
                 // Richest pulse table whose harmonics all stay below Nyquist at this pitch.
@@ -1967,7 +2166,8 @@ impl Renderer {
                     .iter()
                     .position(|&h| h as f64 <= max_h)
                     .unwrap_or(MIP_HARMONICS.len() - 1);
-                let pitch_st = clamp(12.0 * (f0 * inv_base_ref_f0).log2(), -8.0, 8.0);
+                // Follow the intended pitch glide, excluding cycle jitter and flutter.
+                let pitch_st = pitch_semitones(f0 + pitch_offset, inv_base_ref_f0);
                 let oq_target = oq_index(oq_base + pitch_oq * pitch_st);
                 let mut modal = pulses.table(s.oq_idx);
                 let mut eg_modal: &[f32; UG_SIZE] = (&modal.eg_modal[level * UG_SIZE..(level + 1) * UG_SIZE]).try_into().unwrap();
@@ -1980,14 +2180,18 @@ impl Renderer {
                 // The voice box: raising the pitch stretches the folds thinner, so they stay
                 // open longer and close more gently (development hooks, per semitone above
                 // the voice's base pitch; see tools/voice_quality.py).
-                let lax_weight = clamp(lax + (1.0 - av) * 0.35 + pitch_lax * pitch_st + 0.22 * seal_lp * oral_seal, 0.0, 0.92);
+                let lax_weight = clamp(
+                    lax + (1.0 - av) * 0.35 + pitch_lax * pitch_st + 0.22 * seal_lp * oral_seal
+                        - 0.065 * firmness,
+                    0.0, 0.92,
+                );
                 let rem_weight = 1.0 - lax_weight;
                 let base_warm_frac = warmth * if is_female { 0.76 } else { 0.64 }
-                    + if cur_stress == 1 { -0.08 } else { 0.09 } * stress_warm
-                    + pitch_warm * pitch_st
+                    + lerp(stress_offset(f_cur), stress_offset(f_next)) * stress_warm
+                    + pitch_warm * pitch_st - 0.08 * firmness
                     + oq_mod;
                 let dyn_glot_tilt = if glot_tilt > 0.0 || effort_tilt != 0.0 {
-                    clamp(glot_tilt - effort_tilt * pitch_st, 0.0, 0.93)
+                    clamp(glot_tilt - effort_tilt * pitch_st - 0.02 * firmness, 0.0, 0.93)
                 } else {
                     0.0
                 };
@@ -2000,7 +2204,27 @@ impl Renderer {
                 let w_warm = rem_weight * warm_frac;
                 let w_modal = rem_weight * (1.0 - warm_frac);
 
-                let voiced_gain = av * (1.0 + s.shimmer_walk);
+                // Pressure drives the physical solver directly. LF pulses
+                // have fixed RMS, so give them the corresponding change in
+                // excitation instead. Preserve the original voicing gates.
+                let pulse_gain = if has_larynx { 1.0 } else { (1.0 + pressure) * (1.0 + excitation(0)) };
+                let voiced_gain = av * (1.0 + s.shimmer_walk) * pulse_gain;
+                let leak_gain = pulse_gain * (1.0 - 0.12 * firmness);
+                // Firm contact leaves a smaller gap for turbulent air.
+                // Preserve the speaker's breath control on soft releases.
+                let chink = hnm_air_gain * (1. - 0.18 * closure) * (1. + excitation(3));
+                // A firmly closing pulse supplies more upper harmonics.
+                // Vary the existing shelf with effort, upstream of the tract
+                // and aspiration, without changing the manual air control.
+                let brilliance = leak_mix * (0.6 + 0.86 * effort + 0.20 * mix * (1.0 + effort))
+                    * if self.is_female { 1.7 } else { 1.0 };
+                let brilliance = brilliance * (1. + excitation(1));
+                // Match closure sharpness on the periodic signal alone. Use
+                // the previous tilted sample before the tract or aspiration.
+                let sharpness = 0.21 * excitation(1);
+                let top_leak = leak_gain * (1. + excitation(2));
+                let contact_scale = (150. / inst_f0).sqrt() * clamp((365. - inst_f0) / 85., 0., 1.);
+                let contact = [0.141 * excitation(4) * contact_scale, 0.142 * excitation(5) * contact_scale];
 
                 // The simulated folds: what the speaker does with them in this stretch. The
                 // lungs push harder for a higher pitch; the folds are held less firmly in
@@ -2010,8 +2234,10 @@ impl Renderer {
                 let fold_voiced = av > 0.02 || avb > 0.02;
                 let (fold_pressure, fold_gap) = match larynx.as_deref() {
                     Some(l) if fold_voiced => (
-                        l.usual.pressure * 2f64.powf(fold_effort * pitch_st / 12.0) * (1.0 - 0.25 * creak),
-                        l.usual.gap + fold_lax_gap * (lax + fold_lax_quiet * (1.0 - av)) + 0.25e-3 * oq_mod - 0.15e-3 * creak,
+                        l.usual.pressure * 2f64.powf(fold_effort * pitch_st / 12.0)
+                            * (1.0 - 0.25 * creak) * (1.0 + 0.45 * pressure),
+                        l.usual.gap + fold_lax_gap * (lax + fold_lax_quiet * (1.0 - av))
+                            + 0.25e-3 * oq_mod - 0.15e-3 * creak - 0.018e-3 * firmness,
                     ),
                     Some(l) => (0.0, l.usual.gap + fold_lax_gap),
                     None => (0.0, 0.0),
@@ -2022,10 +2248,18 @@ impl Renderer {
                 let oral_open_factor = 1.0 - 0.5 * oral_seal;
                 let par2_gain = a2c * 0.085 * oral_open_factor * par_tap;
                 let par3_gain = a3c * 0.075 * oral_open_factor * par_tap;
-                let open_trach_damp = if is_female { 0.012 } else { 0.008 };
-                let air_open = 1.0 - (seal_lp * oral_seal).min(1.0);
+                // Closing the mouth during a nasal leaves a second outlet
+                // through the open velum. Keep oral radiation attenuated,
+                // but let part of the upper spectrum escape through the nose.
+                let vent = leak_mix * clamp(lerp(f_cur.nasal, f_next.nasal), 0., 1.);
+                // Parallel sound radiated through the nose. The open velum
+                // still couples to the oral tract, but closing the mouth does
+                // not remove this outlet. Lip closure damps /m/ more than /n/.
+                let nasal_radiation = 0.10 * vent * oral_seal * (1. - 0.52 * lerp(f_cur.lip_c, f_next.lip_c));
+                let obstruction = (seal_lp * oral_seal).min(1.0) * (1.0 - 0.46 * vent);
+                let air_open = 1.0 - obstruction;
                 let (cur_muc_p, cur_muc_g) = if seal_lp > 0.0 && oral_seal > 0.02 {
-                    let p = muc_pole + (0.58 - muc_pole) * (seal_lp * oral_seal).min(1.0);
+                    let p = muc_pole + (0.58 - muc_pole) * obstruction;
                     (p, 1.0 - p)
                 } else {
                     (muc_pole, muc_gain)
@@ -2034,7 +2268,21 @@ impl Renderer {
                 air_open_sub[sub] = air_open;
                 muc_sub[sub] = (cur_muc_p, cur_muc_g);
 
+                // As the folds adduct, flow gradually becomes pulsatile.
+                // Couple both the turbulent jet and tracheal load to that
+                // transition instead of switching at a single AV threshold.
+                let u = clamp((av - 0.05) * 4., 0., 1.);
+                let pulsed = u * u * (3. - 2. * u);
                 let need_noise = ah > 0.0003 || av > 0.12 || has_fric;
+                // Taper before the 32nd harmonic can reach Nyquist. Above
+                // that range use only the band-limited LF mip chain.
+                let pulse_mix = leak_mix * pulsed * (if is_female { 0.24 } else { 0.21 })
+                    * clamp((365. - inst_f0) / 85., 0., 1.);
+                // An open glottis also draws energy from the second resonance.
+                // Use the first-order change in pole radius for the extra
+                // bandwidth (about 19 Hz at 24 kHz). A firm seal reduces
+                // this loss on either source.
+                let f2_loss = 0.0025 * leak_mix * pulsed * (1. - 0.25 * closure);
 
                 for i in 0..SUBSTEP_SAMPLES {
                     // 1. Glottal source
@@ -2059,6 +2307,9 @@ impl Renderer {
                         if s.glot_phase >= 1.0 {
                             s.glot_phase -= 1.0;
                             s.sub_harm_toggle = -s.sub_harm_toggle;
+                            if let Some(source) = &mut self.phonation {
+                                source.begin_cycle(s_base + i);
+                            }
                             if cyc_jit_sd > 0.0 || cyc_shim_sd > 0.0 || cyc_shape_sd > 0.0 {
                                 // (the sum of three uniform numbers is close enough to a bell curve)
                                 let mut draw = || {
@@ -2094,7 +2345,6 @@ impl Renderer {
                         let e_mod = eg_modal[idx0] as f64 + (eg_modal[idx1] as f64 - eg_modal[idx0] as f64) * frac;
                         let e_wrm = eg_warm[idx0] as f64 + (eg_warm[idx1] as f64 - eg_warm[idx0] as f64) * frac;
                         let e_lx = eg_lax[idx0] as f64 + (eg_lax[idx1] as f64 - eg_lax[idx0] as f64) * frac;
-                        flow_env = ug_env[idx0] as f64 + (ug_env[idx1] as f64 - ug_env[idx0] as f64) * frac;
 
                         let sub_rough = (roughness - 0.14).max(0.0) * 0.34;
                         let target_cyc_gain = (1.0 + s.sub_harm_toggle * (sub_rough + creak * creak_am)) * (1.0 + s.cyc_shim);
@@ -2105,23 +2355,45 @@ impl Renderer {
                         } else {
                             (w_modal, w_warm)
                         };
-                        glot_excite = (e_mod * wm + e_wrm * ww + e_lx * lax_weight) * s.cur_cyc_gain;
-                        chest_in = ug_body[idx0] as f64 * av * s.cur_cyc_gain * 0.50;
+                        let rate = e_mod * wm + e_wrm * ww + e_lx * lax_weight;
+                        // Air leakage and open-phase loading follow the same
+                        // closure mix as the glottal excitation on this cycle.
+                        let flow = |table: &[f32; UG_SIZE]| {
+                            let a = table[idx0] as f64;
+                            a + (table[idx1] as f64 - a) * frac
+                        };
+                        let opening = flow(ug_env);
+                        let blended = wm * opening + ww * flow(warm_flow) + lax_weight * flow(lax_flow);
+                        let flow = opening + coupling * (blended - opening);
+                        let (rate, flow) = match &self.phonation {
+                            Some(net) if pulse_mix > 0. => net.blend(s.glot_phase, s_base + i, pulse_mix, rate, flow),
+                            _ => (rate, flow),
+                        };
+                        glot_excite = rate * s.cur_cyc_gain;
+                        flow_env = flow;
+                        chest_in = ug_body[idx0] as f64 * av * s.cur_cyc_gain * 0.50 * pulse_gain;
                     }
                     let mut voiced_src = glot_excite * voiced_gain;
                     if dyn_glot_tilt > 0.0 && !has_larynx {
                         // Pole-zero source shelf: warms F2 while preserving upper-formant harmonics when glot_shelf_z > 0.
                         let y = dyn_glot_tilt * s.tilt_y + tilt_dc_norm * (voiced_src - glot_shelf_z * s.tilt_x);
                         s.tilt_x = voiced_src;
+                        voiced_src = y + sharpness * (y - s.tilt_y);
                         s.tilt_y = y;
-                        voiced_src = y;
                     }
                     if let Some([b0, b1, b2, a1, a2]) = edge {
                         let y = b0 * voiced_src + b1 * s.edge[0] + b2 * s.edge[1] - a1 * s.edge[2] - a2 * s.edge[3];
                         s.edge = [voiced_src, s.edge[0], y, s.edge[2]];
-                        voiced_src = y;
+                        voiced_src = y + brilliance * (y - voiced_src);
                     }
 
+                    // Soften periodic energy before adding unvoiced noise.
+                    if calibrated {
+                        let y = soft_b * voiced_src + s.soften[0];
+                        s.soften[0] = s.soften[1] - soft_a1 * y;
+                        s.soften[1] = -soft_b * voiced_src - soft_a2 * y;
+                        voiced_src -= softness * y;
+                    }
                     // 2. Turbulence
                     let mut white = 0.0;
                     let mut asp_src = 0.0;
@@ -2139,8 +2411,8 @@ impl Renderer {
                             s.asp_lp = s.asp_lp * asp_a1 + white * (1.0 - asp_a1);
                             s.asp_lp2 = s.asp_lp2 * asp_a2 + s.asp_lp * (1.0 - asp_a2);
                             asp_air = (white - s.asp_lp) * ah * asp_hf;
-                            let glot_mod = if av > 0.15 { 0.38 + 0.62 * flow_env } else { 1.0 };
-                            asp_src = s.asp_lp2 * ah * glot_mod * asp_gain;
+                            let glot_mod = 1. - 0.62 * pulsed * (1. - flow_env);
+                            asp_src = s.asp_lp2 * ah * glot_mod * asp_gain * leak_gain;
                         }
 
                         // Band-limited glottal-chink air, gated by the open phase of each cycle.
@@ -2148,18 +2420,36 @@ impl Renderer {
                             let hi_air = white - s.hnm_prev * 0.84;
                             s.hnm_prev = white;
                             s.hnm_lp = s.hnm_lp * hnm_lp_a + hi_air * (1.0 - hnm_lp_a);
-                            hnm_src = s.hnm_lp * flow_env * av * hnm_air_gain * hnm_scale;
+                            hnm_src = s.hnm_lp * flow_env * av * chink * hnm_scale * leak_gain;
                         }
                     }
 
                     let mut top_out = 0.0;
                     if top_gain > 0.0 {
+                        // A narrow air component at fs/4 (6 kHz), through
+                        // the same fold opening as the voiced excitation.
+                        if calibrated {
+                            let air = jet_gain * (white - s.top_x2) - 0.64 * s.leak[1];
+                            s.leak = [air, s.leak[0]];
+                            let opening = 0.20 + 0.80 * flow_env;
+                            let jet = leak_scale * (leak_floor + (1. - leak_floor) * flow_env.powi(3));
+                            let leak = opening + leak_mix * (jet - opening);
+                            // A short, tapered pressure transient at LF closure.
+                            // Use the actual oscillator phase, including jitter,
+                            // so upper partials follow pitch through every glide.
+                            let mut jet_output = air * leak;
+                            if contact[0] + contact[1] > 0. && leak_amount > 0. {
+                                let u = (s.glot_phase - 0.78) / (phase_inc * contact_width);
+                                jet_output += phonation::contact_pulse(u, contact);
+                            }
+                            top_out += jet_output * leak_amount * av * top_leak;
+                        }
                         let y = top_b0 * (white - 2.0 * s.top_x1 + s.top_x2) - top_a1 * s.top_y1 - top_a2 * s.top_y2;
                         s.top_x2 = s.top_x1;
                         s.top_x1 = white;
                         s.top_y2 = s.top_y1;
                         s.top_y1 = y;
-                        top_out = y * av * (0.35 + 0.65 * flow_env) * top_gain;
+                        top_out += y * av * (0.35 + 0.65 * flow_env) * top_gain * top_leak;
                     }
 
                     let glot_total = voiced_src + asp_src + hnm_src;
@@ -2183,7 +2473,7 @@ impl Renderer {
                         s.tr_x1 = glot_total;
                         s.tr_y2 = s.tr_y1;
                         s.tr_y1 = y;
-                        let open = if av > 0.15 { flow_env } else { 1.0 };
+                        let open = 1. - pulsed * (1. - flow_env);
                         glot_total + (y - glot_total) * (trach * open).min(1.0)
                     } else {
                         glot_total
@@ -2201,11 +2491,19 @@ impl Renderer {
                     s.y1_2 = s.y1_1;
                     s.y1_1 = y1;
 
-                    let y2 = a2c * y1 + b2c * s.y2_1 + c2c * s.y2_2;
+                    // Move the conjugate poles together, preserving DC gain
+                    // and using the same damping in the parallel F2 path.
+                    let r = 1. - f2_loss * flow_env;
+                    let (b2x, c2x) = (b2c * r, c2c * r * r);
+                    let a2x = 1. - b2x - c2x;
+                    let y2 = a2x * y1 + b2x * s.y2_1 + c2x * s.y2_2;
                     s.y2_2 = s.y2_1;
                     s.y2_1 = y2;
 
                     let y3 = a3c * y2 + b3c * s.y3_1 + c3c * s.y3_2;
+                    // Couple the lower tract resonances to the nasal
+                    // outlet, upstream of the lips and their tissue loss.
+                    let nasal_out = nasal_radiation * (y3 - s.y3_1);
                     s.y3_2 = s.y3_1;
                     s.y3_1 = y3;
 
@@ -2216,7 +2514,7 @@ impl Renderer {
 
                     let par_diff = glot_total - s.prev_par_in;
                     s.prev_par_in = glot_total;
-                    let yp2 = par2_gain * par_diff + b2c * s.p2_1 + c2c * s.p2_2;
+                    let yp2 = par2_gain * par_diff + b2x * s.p2_1 + c2x * s.p2_2;
                     s.p2_2 = s.p2_1;
                     s.p2_1 = yp2;
                     let yp3 = par3_gain * par_diff + b3c * s.p3_1 + c3c * s.p3_2;
@@ -2232,12 +2530,12 @@ impl Renderer {
                     let y_vb = avb_c * (glot_excite * avb) + bvb * s.vb1 + cvb * s.vb2;
                     s.vb2 = s.vb1;
                     s.vb1 = y_vb;
-                    aux_buf[s_base + i] = y_ch * chest_mix + y_vb * VOICE_BAR_MIX;
+                    aux_buf[s_base + i] = y_ch * chest_mix + y_vb * VOICE_BAR_MIX + nasal_out;
 
                     // 5. Frication and bursts (generated at the lips/teeth, bypassing the tissue low-pass)
                     let mut fric_out = 0.0;
                     if has_fric {
-                        let fric_mod = if av > 0.2 { 0.56 + 0.44 * flow_env } else { 1.0 };
+                        let fric_mod = 1. - 0.44 * pulsed * (1. - flow_env);
                         // the pressure pulse of a stop release, ahead of its noise
                         let fr_in = white * af * fric_mod + release_click;
                         release_click = 0.0;
@@ -2517,6 +2815,10 @@ impl Renderer {
                 }
             }
 
+            // Refine the tract output before room reflections, limiting and RMS measurement.
+            if let Some(detail) = &mut self.detail {
+                detail.process(&self.frames, fi, &mut dry_buf);
+            }
             // Pass 3: Blocked room tail + DC blocker + soft limiter
             if room_on {
                 self.room.add_frame(&mut dry_buf);
@@ -2616,5 +2918,56 @@ impl Renderer {
             f.rms = clamp(f.rms * inv_max_rms, 0.0, 1.0);
         }
         pcm
+    }
+}
+
+#[cfg(test)]
+mod tract_tests {
+    use super::*;
+
+    #[test]
+    fn frication_starts_during_the_airflow_ramp_even_at_fixed_frequencies() {
+        let mut cfg = VoiceConfig::male();
+        cfg.room = 0.;
+        let mut frames = vec![silent_tail_frame(cfg.pitch_hz); 2];
+        frames[1].phone = Ph::S;
+        frames[1].af = 0.3;
+        frames[1].fric_g1 = 0.7;
+        let mut renderer = Renderer::new(frames, &cfg);
+        let mut pcm = [0.; SAMPLES_PER_FRAME];
+        renderer.render(1, &mut pcm);
+        assert!(pcm[..SUBSTEP_SAMPLES].iter().all(|&x| x == 0.));
+        assert!(pcm[SUBSTEP_SAMPLES..].iter().any(|&x| x.abs() > 1e-4));
+    }
+
+    #[test]
+    fn skipped_silence_does_not_replay_filter_state() {
+        let mut cfg = VoiceConfig::female();
+        cfg.room = 0.;
+        let mut frames = vec![silent_tail_frame(cfg.pitch_hz); 5];
+        for f in &mut frames[2..] {
+            f.phone = Ph::S;
+            f.af = 0.3;
+            f.fric_g1 = 0.7;
+            f.fric_hp = 3500.;
+        }
+        let mut reference = Renderer::new(frames.clone(), &cfg);
+        let mut prior = Renderer::new(frames, &cfg);
+        prior.st.hp[0][0] = 0.01;
+        prior.st.fr1_x2 = 0.002;
+        prior.st.y3_2 = 0.00001;
+        prior.st.dc_x1 = 0.00001;
+        let mut a = [0.; 4 * SAMPLES_PER_FRAME];
+        let mut b = a;
+        reference.render(4, &mut a);
+        prior.render(1, &mut b[..SAMPLES_PER_FRAME]);
+        prior.render(3, &mut b[SAMPLES_PER_FRAME..]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn highest_notes_have_a_band_limited_pulse() {
+        assert!(MIP_HARMONICS.windows(2).all(|h| h[0] > h[1]));
+        assert!(*MIP_HARMONICS.last().unwrap() * 980 < SAMPLE_RATE as usize / 2);
     }
 }

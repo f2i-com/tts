@@ -2,7 +2,13 @@ import init, { TTS, encodeWav } from "../pkg/tts.js";
 
 const $ = (id) => document.getElementById(id);
 
+// Keep only URLs here. Fetch the model when selected.
+const NEURAL_MODELS = {
+  neural: { url: "../overlays/neural.ttsn", name: "neural" },
+};
+
 const PROMPTS_SPEECH = [
+  ["Long vowels", "I thought the rain would last all afternoon. Then the sky turned blue, and we could see the sea again."],
   [
     "Welcome",
     "Hello! This voice is computed entirely in your browser from a physical model of the human vocal tract. Please pass a little water and butter — it can read numbers like 2026 or $5.99, ask rising questions, and switch between male and female speakers. Isn't that interesting?",
@@ -30,6 +36,23 @@ const PROMPTS_SPEECH = [
 ];
 
 const PROMPTS_SCRIPT = [
+  ["Ryan & Serena", "[ryan] Did you see the moon over the water?\n[serena] I did. It was so bright, I could see all the way to the shore."],
+  ["The puppy", `[ryan, hesitant] So, I might have brought someone home.
+[serena, curious] Who's hiding behind your coat?
+[kit, surprised] Is that a puppy?
+[ivy, delighted] Oh, look at those ears!
+[mara, reassuring] It's all right, little one. You're safe here.
+[cedar, relieved] I think he's starting to relax.
+[basil, playful] Good. Now who's going to tell the cat?
+[pippa, casual] I think she already knows.`],
+  ["Night train", `[ivy] There's the train!
+[kit] Quick, which platform?
+[mara] Three. We've got a minute.
+[cedar] Take my hand. We'll make it.
+[pippa] Wait, where's the dog?
+[basil] Look up at the window.
+[ryan] How did he get on the train?
+[serena] He followed the sandwiches.`],
   [
     "Laughs and sounds",
     `[female, cheerful] You will never guess what happened at the meeting. [giggle]\n[deep, calm] [hmm] Go on.\n[female] The projector fell off the table, [gasp] and everyone just carried on talking! [laugh]\n[female, laughing] And then he tried to pick it up, and dropped it again!\n[deep] [chuckle] Of course he did. [sigh=1.2s] Mondays.\n[female, whisper] [shh] Here he comes.`,
@@ -44,7 +67,7 @@ const PROMPTS_SCRIPT = [
   ],
   [
     "Roundtable",
-    `[woman_a] Welcome back to our studio roundtable! Let's check in with everyone.\n[man_a, speed=1.08] Everything on the WebAssembly build is running over 400 times real-time.\n[woman_b, calm] And speaker profiles are just a handful of physical numbers — zero megabytes of weights.\n[man_b, serious] Ready to ship anywhere a browser runs.`,
+    `[woman_a] Welcome back to our studio roundtable! Let's check in with everyone.\n[man_a, speed=1.08] We're all speaking right here in your browser.\n[woman_b, calm] And you can change the shape of my vowels without changing my pitch.\n[man_b, serious] Ready to ship anywhere a browser runs.`,
   ],
   [
     "Breaks into song",
@@ -97,8 +120,22 @@ const PROMPTS_SING = [
   },
 ];
 
+// Each profile has a single name across the voice cards, script tags and chorus.
+const CHARACTERS = [
+  ["qwen_male", "Ryan", "Lively", 104],
+  ["qwen_female", "Serena", "Soft", 195.5],
+  ["qwen_cedar", "Cedar", "Warm", 117],
+  ["qwen_ivy", "Ivy", "Bright", 211],
+  ["qwen_kit", "Kit", "Brisk", 136],
+  ["qwen_pippa", "Pippa", "Playful", 229],
+  ["qwen_basil", "Basil", "Deep", 90],
+  ["qwen_mara", "Mara", "Mellow", 169],
+];
+const trainedNames = Object.fromEntries(CHARACTERS.map(([id, name]) => [`profile:${id}`, name.toLowerCase()]));
+
 const SINGER_VOICE_OPTIONS = [
   ["current", "Your voice"],
+  ...CHARACTERS.map(([, name]) => [name.toLowerCase(), name]),
   ["soprano", "Soprano"],
   ["alto", "Alto"],
   ["bright", "Bright"],
@@ -114,36 +151,41 @@ const SINGER_VOICE_OPTIONS = [
 ];
 
 const SLIDERS_ESSENTIALS = [
-  ["pitchHz", "Pitch", 60, 350, 1, " Hz"],
-  ["tractLengthCm", "Vocal tract", 12.2, 21.5, 0.1, " cm"],
-  ["speed", "Speaking rate", 0.55, 1.75, 0.01, "×"],
-  ["expressiveness", "Expressiveness", 0, 2.5, 0.02, ""],
+  ["pitchHz", "Pitch", 60, 350, 0.5, " Hz"],
+  ["tractLengthCm", "Tract length", 12.2, 21.5, 0.01, " cm"],
+  ["speed", "Speaking rate", 0.55, 1.75, 0.001, "×"],
+  ["expressiveness", "Expressiveness", 0, 3, 0.01, ""],
   ["warmth", "Warmth", 0, 1, 0.01, ""],
   ["breathiness", "Breathiness", 0, 0.85, 0.01, ""],
-  ["crispness", "Consonant crispness", 0.45, 1.6, 0.01, ""],
+  ["crispness", "Consonant crispness", 0.45, 1.6, 0.005, ""],
   ["variation", "Unevenness", 0, 1, 0.01, ""],
   ["pauses", "Pause length", 0.3, 3, 0.05, "×"],
   ["breaths", "Sentence breaths", 0, 1, 0.01, ""],
   ["room", "Room ambience", 0, 1, 0.01, ""],
-  ["volume", "Output volume", 0, 2, 0.01, ""],
+  ["volume", "Output volume", 0, 4, 0.01, ""],
   ["laughter", "Laughing while speaking", 0, 1, 0.05, ""],
 ];
 
+const SLIDERS_FORMANTS = [
+  ["formants.0", "F1 openness", 0.75, 1.35, 0.001, "×"],
+  ["formants.1", "F2 frontness", 0.75, 1.35, 0.001, "×"],
+  ["formants.2", "F3", 0.75, 1.35, 0.001, "×"],
+  ["formants.3", "F4", 0.75, 1.35, 0.001, "×"],
+  ["formants.4", "F5", 0.75, 1.35, 0.001, "×"],
+];
+
 const SLIDERS_PHYSICS = [
-  ["closure", "Closure sharpness", 0, 1, 0.05, ""],
+  ["closure", "Closure sharpness", 0, 1, 0.01, ""],
   ["openQuotient", "Open quotient", 0.5, 0.74, 0.01, ""],
   ["pitchCoupling", "Pitch coupling", 0, 1, 0.01, ""],
   ["subglottal", "Subglottal airway", 0, 1, 0.01, ""],
   ["chestResonance", "Chest body", 0, 1, 0.01, ""],
   ["roughness", "Roughness", 0, 0.75, 0.01, ""],
-  ["nasality", "Nasality", 0, 0.8, 0.01, ""],
+  ["nasality", "Nasality", 0, 0.8, 0.001, ""],
   ["vibrato", "Vibrato depth", 0, 1, 0.01, ""],
   ["creak", "Vocal fry (creak)", 0, 1, 0.05, ""],
   ["air", "Air above 5 kHz", 0, 1, 0.01, ""],
-  ["formants.0", "Vowel openness (F1)", 0.8, 1.25, 0.01, "×"],
-  ["formants.1", "Tongue frontness (F2)", 0.8, 1.25, 0.01, "×"],
-  ["formants.2", "Third formant (F3)", 0.8, 1.25, 0.01, "×"],
-  ["formants.3,4", "Upper cluster (F4, F5)", 0.8, 1.25, 0.01, "×"],
+  ["tractDetail", "Tract detail", 0, 1, 0.01, ""],
 ];
 
 const SLIDERS_TONE_MACRO = [
@@ -154,6 +196,7 @@ const SLIDERS_TONE_MACRO = [
 
 // [file, name, notes shown under the name, speaking pitch in Hz]
 const PROFILES = [
+  ...CHARACTERS.map(([id, name, quality, pitch]) => [id, name, [quality, `${pitch} Hz`], pitch]),
   ["arctic_bdl", "US man A", ["113 Hz", "brisk"], 113],
   ["arctic_rms", "US man B", ["92 Hz", "deep"], 92],
   ["arctic_slt", "US woman A", ["186 Hz", "clear"], 186],
@@ -323,30 +366,49 @@ function cycleTheme() {
 // Helpers for reading/writing nested settings
 function readSetting(settings, key) {
   const [name, idx] = key.split(".");
-  return idx === undefined ? settings[name] : settings[name][Number(idx.split(",")[0])];
+  if (name === "vowels") return settings.vowels?.[selectedVowel]?.[idx] ?? 1;
+  if (name === "articulation") {
+    const value = settings.articulation?.[$("soundSelect").value]?.[idx] ?? 0;
+    return idx === "2" ? value / 10 : value;
+  }
+  return idx === undefined ? settings[name] : settings[name][idx];
 }
 
 function writeSetting(key, value) {
   const [name, idx] = key.split(".");
-  if (idx === undefined) {
+  if (name === "vowels") {
+    const values = getVowelMult(selectedVowel);
+    values[idx] = value;
+    voice.configure({ vowels: { [selectedVowel]: values } });
+    drawVowelSpace();
+  } else if (name === "articulation") {
+    const id = $("soundSelect").value;
+    const articulation = voice.settings.articulation || {};
+    const values = articulation[id] || [0, 0, 0, 0];
+    values[idx] = idx === "2" ? Math.round(10 * value) : value;
+    articulation[id] = values;
+    voice.configure({ articulation });
+  } else if (idx === undefined) {
     voice.configure({ [name]: value });
   } else {
     const values = Array.from(voice.settings[name]);
-    for (const i of idx.split(",")) values[Number(i)] = value;
+    values[idx] = value;
     voice.configure({ [name]: values });
   }
 }
 
 function formatVal(val, step, unit) {
   // as many decimals as the step needs (0.05 steps show 0.75, not 0.8), without trailing zeros
-  const decimals = step < 0.1 ? 2 : step < 1 ? 1 : 0;
-  const num = Number(val).toFixed(decimals).replace(/\.0+$/, "").replace(/(\.\d)0$/, "$1");
+  const decimals = step < 0.01 ? 3 : step < 0.1 ? 2 : step < 1 ? 1 : 0;
+  const num = Number(val).toFixed(decimals).replace(/\.0+$/, "").replace(/(\.\d*?[1-9])0+$/, "$1");
   return `${val > 0 && unit === " dB" ? "+" : ""}${num}${unit}`;
 }
 
 function scheduleAutoSpeak() {
-  if (!$("autoSpeakCheck").checked) return;
+  rememberTrainedVoice();
+  updateApiSnippet();
   clearTimeout(autoSpeakTimer);
+  if (!$("autoSpeakCheck").checked) return;
   autoSpeakTimer = setTimeout(() => speak(0), 220);
 }
 
@@ -368,7 +430,7 @@ function paintRange(input) {
 
 // Build sliders for a container. One entry per control:
 //   [setting key, label, min, max, step, unit suffix]
-// A key may address array members: "formants.0", or "formants.3,4" to move several together.
+// A key such as "formants.0" adjusts one array member.
 function populateSliders(containerId, defs) {
   const host = $(containerId);
   for (const [key, label, min, max, step, unit] of defs) {
@@ -378,6 +440,7 @@ function populateSliders(containerId, defs) {
     const input = wrap.querySelector("input");
     const out = wrap.querySelector("output");
     input.dataset.key = key;
+    input.setAttribute("aria-label", label);
     input.dataset.step = String(step);
     input.dataset.unit = unit;
     input.addEventListener("input", () => {
@@ -412,7 +475,7 @@ function buildEqBars() {
     col.innerHTML = `
       <output id="eqOut${idx}">0</output>
       <div class="eq-vslider-wrap">
-        <input class="rng" type="range" min="-18" max="18" step="0.5" value="0" data-band="${idx}" aria-label="${hz} Hz" title="${hz} Hz (double-click for 0 dB)">
+        <input class="rng" type="range" min="-18" max="18" step="0.1" value="0" data-band="${idx}" aria-label="${hz} Hz" title="${hz} Hz (double-click for 0 dB)">
       </div>
       <span class="eq-hz">${hzText}</span>
     `;
@@ -721,6 +784,7 @@ function setStudioMode(mode) {
   else if (studioMode === "script") savedScriptText = $("text").value;
 
   studioMode = mode;
+  updateModel();
   $("modeSpeechBtn").classList.toggle("active", mode === "speech");
   $("modeScriptBtn").classList.toggle("active", mode === "script");
   $("modeSingBtn").classList.toggle("active", mode === "sing");
@@ -772,14 +836,38 @@ function buildVoiceCards() {
     card.dataset.cardId = cardId;
     card.innerHTML = voiceCardHtml(title, notes, pitchHz);
     card.onclick = () => loadBuiltinProfile(id, title, cardId);
-    profileHost.append(card);
+    const tag = trainedNames[cardId];
+    (tag ? $("tractCards") : profileHost).append(card);
+    if (tag) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "tag-pill";
+      button.dataset.tag = `[${tag}] `;
+      button.textContent = title;
+      $("characterTags").append(button);
+    }
   }
 }
 
 function markCustomCard() {
-  $("preset").value = "";
-  for (const el of document.querySelectorAll(".voice-card")) {
-    el.classList.toggle("active", false);
+  $("voiceName").textContent = baseLabel + " · edited";
+}
+
+// Each trained speaker keeps its own edits when switching back and forth.
+// The same names in the score and dialogue use the edited voices too.
+const editedProfiles = new Map();
+const characterDefaults = new Map();
+function rememberTrainedVoice() {
+  const name = trainedNames[activeCardId];
+  if (!name) return;
+  const settings = voice.settings;
+  voice.registerVoice(name, settings);
+  if (JSON.stringify(settings) === JSON.stringify(baseSettingsSnapshot)) {
+    editedProfiles.delete(activeCardId);
+    $("voiceName").textContent = baseLabel;
+  } else {
+    editedProfiles.set(activeCardId, settings);
+    $("voiceName").textContent = baseLabel + " · edited";
   }
 }
 
@@ -787,28 +875,137 @@ function highlightActiveCard(cardId) {
   activeCardId = cardId;
   $("preset").value = cardId;
   for (const el of document.querySelectorAll(".voice-card")) {
-    el.classList.toggle("active", el.dataset.cardId === cardId);
+    const active = el.dataset.cardId === cardId;
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-pressed", String(active));
+    if (active) baseLabel = el.querySelector(".vc-name").textContent;
   }
+  $("voiceName").textContent = baseLabel;
 }
 
 function selectBuiltinPreset(id) {
+  selection++;
   clearStickySegment();
   voice.configure(id);
   baseSettingsSnapshot = structuredCloneSettings(voice.settings);
   syncControls(id);
-  $("profileStatus").textContent = `${id[0].toUpperCase()}${id.slice(1)} voice, with ${voice.settings.folds ? "simulated vocal folds" : "the equation pulse"}.`;
+  $("profileStatus").textContent = `${id[0].toUpperCase()}${id.slice(1)} voice selected.`;
   scheduleAutoSpeak();
 }
 
+// Load a profile once and ignore late responses after another selection.
+const profiles = new Map();
+let selection = 0;
+let bypassed = false;
+let baseLabel = "Ryan";
+
+async function readProfile(id) {
+  if (profiles.has(id)) return profiles.get(id);
+  let profile = globalThis.studioAssets?.profiles[id];
+  if (!profile) {
+    const response = await fetch(`../profiles/${id}.json`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    profile = await response.json();
+  }
+  profiles.set(id, profile);
+  return profile;
+}
+
 async function loadBuiltinProfile(id, label, cardId) {
+  const request = ++selection;
   try {
-    const res = await fetch(`../profiles/${id}.json`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const profile = await res.json();
+    const profile = await readProfile(id);
+    if (request !== selection) return;
     applyProfileObject(profile, label, cardId);
+    if (editedProfiles.has(cardId)) {
+      voice.configure({ preset: profile.gender, ...editedProfiles.get(cardId) });
+      syncControls();
+    }
+    if (trainedNames[cardId] && !NEURAL_MODELS[$("overlaySelect").value] && $("overlaySelect").value !== "tract") {
+      $("overlaySelect").value = "tract";
+      await loadOverlay();
+    }
     scheduleAutoSpeak();
   } catch (err) {
-    $("profileStatus").textContent = `That voice could not be loaded (${err.message}).`;
+    if (request === selection) $("profileStatus").textContent = `Could not load ${label} (${err.message}).`;
+  }
+}
+
+function updateModel() {
+  const mode = $("overlaySelect").value;
+  const singing = studioMode === "sing";
+  const on = mode === "tract" && voice.hasOverlay();
+  const value = Number($("modelStrength").value);
+  $("strengthWrap").hidden = !on;
+  $("strengthValue").textContent = value + "%";
+  $("bypassBtn").setAttribute("aria-pressed", String(bypassed));
+  $("bypassBtn").textContent = bypassed ? "Restore" : "Bypass";
+  $("modelStrength").disabled = singing || bypassed;
+  $("overlaySelect").disabled = singing;
+  $("bypassBtn").disabled = singing;
+  paintRange($("modelStrength"));
+  if (on) voice.setOverlayStrength(bypassed ? 0 : value / 100);
+  $("profileStatus").textContent = singing ? "Singing uses the vocal tract. The speech overlay resumes when you switch back."
+    : on ? (bypassed || !value ? "Overlay bypassed. Voice and tract settings are unchanged."
+      : `Qwen3-TTS training · ${(overlayCache.tract.byteLength / 1e6).toFixed(2)} MB overlay shared by all voices`)
+    : mode === "tract" ? "Loading trained voices…"
+    : mode === "none" ? "Vocal tract without the speech overlay"
+    : mode === "bark" ? "Bark spectral polish"
+    : overlayCache[mode] ? `${NEURAL_MODELS[mode].name} voice · ${(overlayCache[mode].byteLength / 1e6).toFixed(2)} MB (incl. vocal SFX)`
+    : NEURAL_MODELS[mode].name + " voice";
+  updateApiSnippet();
+}
+
+const overlayCache = {};
+let overlayRequest = 0;
+async function loadOverlay() {
+  const request = ++overlayRequest;
+  const mode = $("overlaySelect").value;
+  const neural = NEURAL_MODELS[mode];
+  stopPlayback(true);
+  clearTimeout(autoSpeakTimer);
+  voice.clearOverlay();
+  $("neuralControls").hidden = true;
+  $("strengthWrap").hidden = true;
+  $("profileStatus").textContent = "Loading speech model…";
+  for (const id of ["overlaySelect", "speak", "retake", "download", "compareBtn"]) $(id).disabled = true;
+  async function bytes(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.arrayBuffer();
+  }
+  try {
+    if (mode === "tract") {
+      overlayCache.tract ??= await (globalThis.studioAssets?.tract() ?? bytes("../overlays/tract.ttso"));
+      if (request !== overlayRequest) return;
+      if (voice.loadOverlay(overlayCache.tract) !== "any") throw new Error("Expected a shared model.");
+    } else if (mode === "bark") {
+      for (const gender of ["male", "female"]) {
+        overlayCache[gender] ??= await bytes(`../overlays/${gender}.ttso`);
+        if (request !== overlayRequest) return;
+        voice.loadOverlay(overlayCache[gender]);
+      }
+    } else if (neural) {
+      overlayCache[mode] ??= await bytes(neural.url);
+      if (request !== overlayRequest) return;
+      voice.loadOverlay(overlayCache[mode]);
+      $("neuralControls").hidden = false;
+    }
+    if (lastSpeech) $("status").textContent = readyText();
+    updateModel();
+  } catch (err) {
+    if (request !== overlayRequest) return;
+    $("overlaySelect").value = "none";
+    voice.clearOverlay();
+    updateModel();
+    $("profileStatus").textContent = `Model unavailable (${err.message}). Using the vocal tract without an overlay.`;
+  } finally {
+    if (request === overlayRequest) {
+      $("overlaySelect").disabled = studioMode === "sing";
+      if (document.documentElement.dataset.ready) {
+        for (const id of ["speak", "retake", "download", "compareBtn"]) $(id).disabled = false;
+      }
+    }
   }
 }
 
@@ -821,17 +1018,20 @@ function applyProfileObject(profile, label, cardId = "") {
     throw new Error('Profile requires "gender": "male" or "female"');
   }
   clearStickySegment();
-  const { volume, variation, seed, folds } = voice.settings;
-  voice.configure(profile.gender);
-  voice.configure({ ...profile, volume, variation, seed, folds: profile.folds ?? folds });
-  baseSettingsSnapshot = structuredCloneSettings(voice.settings);
+  // A single configure is atomic, including validation of imported fields.
+  // Presets normally inherit these four values. A saved voice must sound
+  // the same regardless of the voice the listener used just before it.
+  voice.configure({ preset: profile.gender, volume: 1, variation: 0.5, folds: false, seed: 0, ...profile });
+  baseLabel = label;
+  // A saved setup may include edits. Keep Reset and the slider ticks tied
+  // to the original character when the user reloads it.
+  baseSettingsSnapshot = characterDefaults.get(cardId) ?? structuredCloneSettings(voice.settings);
   syncControls(cardId);
-  $("profileStatus").textContent = `${label}: settings fitted to a real speaker. No audio of them is used.`;
+  updateModel();
 }
 
-function syncControls(cardId) {
-  const s = voice.settings;
-  for (const input of document.querySelectorAll("label.slider input[type='range']")) {
+function syncSliders(s, container = document) {
+  for (const input of container.querySelectorAll("label.slider input[data-key]")) {
     const val = readSetting(s, input.dataset.key);
     input.value = val;
     const row = input.closest("label.slider");
@@ -841,6 +1041,11 @@ function syncControls(cardId) {
     const own = baseSettingsSnapshot ? readSetting(baseSettingsSnapshot, input.dataset.key) : val;
     row.querySelector(".s-track").style.setProperty("--def", rangeFraction(input, Number(own)).toFixed(4));
   }
+}
+
+function syncControls(cardId) {
+  const s = voice.settings;
+  syncSliders(s);
   s.tone.forEach((g, idx) => {
     const input = document.querySelector(`#eqBars input[data-band="${idx}"]`);
     const out = $(`eqOut${idx}`);
@@ -889,77 +1094,54 @@ function updateLivePhonetics() {
   $("ipa").textContent = phoneticMode === "ipa" ? voice.phonemize(stripped || raw) : voice.arpabet(stripped || raw);
 }
 
-function updateApiSnippet() {
-  const box = $("apiSnippetBox");
-  if (!box) return;
-  const loaderHeader = `// tts.wasm is the whole engine: its JavaScript wrapper is stored inside it.
-const { instance: { exports: w } } = await WebAssembly.instantiateStreaming(fetch("./tts.wasm"));
-const { TTS, encodeWav } = Function("wasm", new TextDecoder().decode(
-  new Uint8Array(w.memory.buffer, w.tts_glue_ptr(), w.tts_glue_len())
-))(w);`;
-
-  if (studioMode === "sing") {
-    if (singSubView === "solo") {
-      const n = $("soloNotesInput").value.trim().replace(/\s+/g, " ");
-      const l = $("soloLyricsInput").value.trim().replace(/"/g, '\\"');
-      const bpm = Number($("singBpmInput").value) || 104;
-      box.textContent = `<script type="module">
-${loaderHeader}
-
-const voice = new TTS(); // or new TTS("female") / new TTS(TTS.randomVoice())
-await voice.playSong("${n}", "${l}", ${bpm});
-</script>`;
-    } else {
-      const bpm = Number($("singBpmInput").value) || 104;
-      const lyr = $("chorusLyricsInput").value.trim().replace(/"/g, '\\"');
-      const partsCode = chorusPartsState
-        .filter((p) => p.active)
-        .map((p) => {
-          const vProp = p.voice && p.voice !== "current" ? `voice: "${p.voice}", ` : "";
-          return `    { name: "${p.name}", ${vProp}gain: ${p.gain}, notes: "${p.notes.trim()}", lyrics }`;
-        })
-        .join(",\n");
-      box.textContent = `<script type="module">
-${loaderHeader}
-
-const voice = new TTS();
-const lyrics = "${lyr}";
-await voice.playChorus({
-  bpm: ${bpm},
-  parts: [
-${partsCode}
-  ]
-});
-</script>`;
-    }
-  } else if (studioMode === "script") {
-    const sampleScript = $("text").value.trim().replace(/`/g, "\\`");
-    box.textContent = `<script type="module">
-${loaderHeader}
-
-const voice = new TTS();
-
-// Invent named characters (fix what matters, the rest is drawn at random):
-voice.randomize({ name: "hero", gender: "female", speed: 1.06 });
-voice.randomize({ name: "guide", gender: "male", pitchHz: 94 });
-
-// Perform the script; [hero] and [guide] now work as voice tags in it:
-await voice.playScript(\`${sampleScript}\`);
-</script>`;
-  } else {
-    const said = JSON.stringify($("text").value.trim() || "Hello!");
-    const who = voice && voice.settings.gender === "female" ? '"female"' : "";
-    box.textContent = `<script type="module">
-${loaderHeader}
-
-const voice = new TTS(${who}); // or a preset id, or a settings object
-await voice.play(${said});
-
-// Invent a voice (fix what matters, the rest is drawn at random) and reuse it:
-const custom = TTS.randomVoice({ gender: "female", warmth: 0.7 });
-await new TTS(custom).play("The same settings always give the same voice.");
-</script>`;
+function songSettings() {
+  const bpm = Number($("singBpmInput").value) || 104;
+  const transpose = Number($("singTransposeInput").value) || 0;
+  if (singSubView === "solo") {
+    return { bpm, transpose, notes: $("soloNotesInput").value, lyrics: $("soloLyricsInput").value };
   }
+  if (singSubView === "raw") return $("rawScoreInput").value;
+  return {
+    bpm,
+    parts: chorusPartsState.filter(p => p.active && p.notes.trim()).map(p => ({
+      name: p.name,
+      ...(p.voice && p.voice !== "current" ? { voice: p.voice } : {}),
+      gain: p.gain, transpose, notes: p.notes, lyrics: $("chorusLyricsInput").value,
+    })),
+  };
+}
+
+function isScript() {
+  return studioMode === "script" || /\[[a-zA-Z_/]/.test($("text").value);
+}
+
+function updateApiSnippet() {
+  if (!voice) return;
+  const literal = value => JSON.stringify(value).replaceAll("<", "\\u003c");
+  const mode = $("overlaySelect").value;
+  const code = [
+    '<script type="module">',
+    'import init, { TTS } from "./tts.js";',
+    "await init();",
+    "const voice = new TTS(" + literal(voice.settings) + ");",
+  ];
+  if (studioMode !== "sing" && voice.hasOverlay()) {
+    const files = mode === "tract" ? ["tract.ttso"] : mode === "bark" ? ["male.ttso", "female.ttso"]
+      : ["neural.ttsn"];
+    for (const file of files) {
+      code.push(`voice.loadOverlay(await (await fetch("./overlays/${file}")).arrayBuffer());`);
+    }
+    if (mode === "tract") code.push(`voice.setOverlayStrength(${bypassed ? 0 : Number($("modelStrength").value) / 100});`);
+  }
+  const song = studioMode === "sing";
+  if (song || isScript()) {
+    for (const [name, settings] of Object.entries(voice.voices())) {
+      code.push(`voice.registerVoice(${literal(name)}, ${literal(settings)});`);
+    }
+  }
+  const method = song ? (singSubView === "solo" ? "playSong" : "playChorus") : isScript() ? "playScript" : "play";
+  code.push(`await voice.${method}(${literal(song ? songSettings() : $("text").value)});`, "</script>");
+  $("apiSnippetBox").textContent = code.join("\n");
 }
 
 // ============================================================================
@@ -2610,15 +2792,16 @@ function getVowelMult(vName) {
   return cur ? [cur[0], cur[1], cur[2]] : [1, 1, 1];
 }
 
-function vowelCanvasCoords(vName, w, h) {
+const VOWEL_PAD_X = 28;
+const VOWEL_PAD_Y = 24;
+const VOWEL_SCALE = 0.85;
+
+function vowelCanvasCoords(vName, w, h, m1 = 1, m2 = 1) {
   const info = VOWEL_INFO[vName];
-  const [m1, m2] = getVowelMult(vName);
-  const padX = 28;
-  const padY = 24;
   // Higher F2 multiplier = further front (left); higher F1 multiplier = more open (down)
-  const nx = Math.max(0.04, Math.min(0.96, info.x - (m2 - 1) * 0.85));
-  const ny = Math.max(0.06, Math.min(0.94, info.y + (m1 - 1) * 0.85));
-  return [padX + nx * (w - 2 * padX), padY + ny * (h - 2 * padY)];
+  const nx = Math.max(0.04, Math.min(0.96, info.x - (m2 - 1) * VOWEL_SCALE));
+  const ny = Math.max(0.06, Math.min(0.94, info.y + (m1 - 1) * VOWEL_SCALE));
+  return [VOWEL_PAD_X + nx * (w - 2 * VOWEL_PAD_X), VOWEL_PAD_Y + ny * (h - 2 * VOWEL_PAD_Y)];
 }
 
 function drawVowelSpace() {
@@ -2655,18 +2838,19 @@ function drawVowelSpace() {
   ctx.textAlign = "left";
   ctx.fillText("open", 10 * dpr, h - 9 * dpr);
 
-  for (const name of TTS.vowelNames()) {
-    if (!VOWEL_INFO[name]) continue;
-    const [x, y] = vowelCanvasCoords(name, w, h);
-    const [m1, m2] = getVowelMult(name);
-    const shifted = Math.abs(m1 - 1) > 0.005 || Math.abs(m2 - 1) > 0.005;
+  const vowels = voice.settings.vowels;
+  const points = TTS.vowelNames().filter(name => VOWEL_INFO[name]).map(name => {
+    const [m1, m2, m3] = vowels[name] || [1, 1, 1];
+    const [x, y] = vowelCanvasCoords(name, w, h, m1, m2);
+    return { name, m1, m2, m3, x, y };
+  });
+  const labels = [];
+  for (const { name, m1, m2, m3, x, y } of points) {
+    const shifted = [m1, m2, m3].some(v => Math.abs(v - 1) > 0.005);
     const isSel = name === selectedVowel;
 
     if (shifted) {
-      const padX = 28;
-      const padY = 24;
-      const bx = padX + VOWEL_INFO[name].x * (w - 2 * padX);
-      const by = padY + VOWEL_INFO[name].y * (h - 2 * padY);
+      const [bx, by] = vowelCanvasCoords(name, w, h);
       ctx.strokeStyle = "rgba(242, 184, 75, 0.55)";
       ctx.lineWidth = 1.2 * dpr;
       ctx.beginPath();
@@ -2685,68 +2869,138 @@ function drawVowelSpace() {
 
     ctx.fillStyle = FILM.bone;
     ctx.font = `${14 * dpr}px ${IPA_FONT}`;
-    ctx.fillText(VOWEL_INFO[name].ipa, x + 10 * dpr, y + 4.5 * dpr);
+    // Move a label around its dot when two edited vowels come close.
+    const text = VOWEL_INFO[name].ipa;
+    const width = ctx.measureText(text).width;
+    const gap = 10 * dpr;
+    const choices = [[x + gap, y], [x - gap - width, y], [x - width / 2, y - 1.8 * gap], [x - width / 2, y + 1.8 * gap]];
+    const position = choices.find(([left, cy]) => {
+      const right = left + width;
+      if (left < 0 || right > w || cy < gap || cy > h - gap) return false;
+      const overlaps = (px, py, radius) => Math.abs(cy - py) < 1.5 * gap && left < px + radius && right > px - radius;
+      return !points.some(dot => overlaps(dot.x, dot.y, gap * 0.8)) &&
+        !labels.some(label => overlaps(...label));
+    }) || choices[x > w / 2 ? 1 : 0];
+    labels.push([position[0] + width / 2, position[1], width / 2 + dpr]);
+    ctx.fillText(text, position[0], position[1] + 4.5 * dpr);
   }
+}
+
+const CONTEXTS = { stress: "Stressed vowels", nuclear: "Main accent", final: "Last word of a phrase" };
+
+function selectSound(id) {
+  $("soundSelect").value = id;
+  const vowel = VOWEL_INFO[id];
+  if (vowel) {
+    selectedVowel = id;
+    $("hearVowel").textContent = "Hear “" + vowel.word + "”";
+  }
+  const consonant = !vowel && !CONTEXTS[id];
+  $("vowelEditor").hidden = !vowel;
+  for (const input of $("slidersArticulation").querySelectorAll("input")) {
+    input.closest("label").hidden = consonant && input.dataset.key !== "articulation.0";
+  }
+  $("articulationHint").textContent = consonant
+    ? "Consonants use the duration adjustment only."
+    : "Pitch and onset are in cents. 100 cents is one semitone. Adjustments combine with stress and phrase settings.";
+  syncSliders(voice.settings, $("tabSounds"));
+  drawVowelSpace();
+}
+
+function buildSoundEditor() {
+  const select = $("soundSelect");
+  function group(name, entries) {
+    const list = document.createElement("optgroup");
+    list.label = name;
+    for (const [id, label] of entries) list.append(new Option(label, id));
+    select.append(list);
+  }
+  group("Vowels", TTS.vowelNames().map(id => [id, id + " · " + VOWEL_INFO[id].word]));
+  group("Emphasis", Object.entries(CONTEXTS));
+  group("Consonants", "P B T D K G CH JH F V TH DH S Z SH ZH HH M N NG L R W Y".split(" ").map(id => [id, id]));
+  populateSliders("slidersArticulation", [
+    ["articulation.0", "Duration", -12, 12, 1, "%"],
+    ["articulation.1", "Pitch", -90, 90, 1, " ct"],
+    ["articulation.2", "Level", -1.8, 1.8, 0.1, " dB"],
+    ["articulation.3", "Onset", -90, 90, 1, " ct"],
+  ]);
+  populateSliders("slidersVowels", [1, 2, 3].map(i => ["vowels." + (i - 1), "Vowel F" + i, 0.6, 1.6, 0.01, "×"]));
+  select.onchange = () => selectSound(select.value);
+  $("hearVowel").onclick = () => previewShortPhrase(VOWEL_INFO[selectedVowel].word);
+  $("soundReset").onclick = () => {
+    const id = select.value;
+    const articulation = voice.settings.articulation || {};
+    const original = baseSettingsSnapshot.articulation?.[id];
+    if (original) articulation[id] = original;
+    else delete articulation[id];
+    const vowels = VOWEL_INFO[id] ? { [id]: baseSettingsSnapshot.vowels?.[id] || [1, 1, 1] } : {};
+    voice.configure({ articulation, vowels });
+    selectSound(id);
+    scheduleAutoSpeak();
+  };
+  selectSound(selectedVowel);
 }
 
 function setupVowelCanvasInteraction() {
   const canvas = $("vowelCanvas");
   let dragging = null;
-  let moved = false;
 
-  const pickVowel = (clientX, clientY) => {
+  const pointerPosition = (e) => {
     const rect = canvas.getBoundingClientRect();
-    const dpr = canvas.width / rect.width;
-    const mx = (clientX - rect.left) * dpr;
-    const my = (clientY - rect.top) * dpr;
+    return [
+      (e.clientX - rect.left) * canvas.width / rect.width,
+      (e.clientY - rect.top) * canvas.height / rect.height,
+    ];
+  };
+
+  canvas.addEventListener("pointerdown", (e) => {
+    const [mx, my] = pointerPosition(e);
     let best = null;
-    let bestD = (22 * dpr) ** 2;
+    let bestD = (22 * canvas.width / canvas.getBoundingClientRect().width) ** 2;
     for (const name of TTS.vowelNames()) {
       if (!VOWEL_INFO[name]) continue;
-      const [vx, vy] = vowelCanvasCoords(name, canvas.width, canvas.height);
+      const [vx, vy] = vowelCanvasCoords(name, canvas.width, canvas.height, ...getVowelMult(name));
       const d = (mx - vx) ** 2 + (my - vy) ** 2;
       if (d < bestD) {
         bestD = d;
         best = name;
       }
     }
-    return { best, mx, my, w: canvas.width, h: canvas.height };
-  };
-
-  canvas.addEventListener("pointerdown", (e) => {
-    const { best } = pickVowel(e.clientX, e.clientY);
     if (!best) return;
-    selectedVowel = best;
-    dragging = best;
-    moved = false;
+    selectSound(best);
+    const [m1, m2, m3] = getVowelMult(best);
+    dragging = { name: best, mx, my, m1, m2, m3 };
     canvas.setPointerCapture(e.pointerId);
-    const [m1, m2] = getVowelMult(best);
     $("vowelReadout").textContent = `/${VOWEL_INFO[best].ipa}/ as in "${VOWEL_INFO[best].word}": F1 ×${m1.toFixed(2)}, F2 ×${m2.toFixed(2)}`;
     drawVowelSpace();
   });
 
   canvas.addEventListener("pointermove", (e) => {
     if (!dragging) return;
-    moved = true;
-    const rect = canvas.getBoundingClientRect();
-    const nx = Math.max(0.04, Math.min(0.96, (e.clientX - rect.left) / rect.width));
-    const ny = Math.max(0.06, Math.min(0.94, (e.clientY - rect.top) / rect.height));
-    const info = VOWEL_INFO[dragging];
-    const m2 = Math.max(0.7, Math.min(1.35, 1 + (info.x - nx) / 0.85));
-    const m1 = Math.max(0.7, Math.min(1.35, 1 + (ny - info.y) / 0.85));
-    const [, , m3] = getVowelMult(dragging);
-    voice.configure({ vowels: { [dragging]: [m1, m2, m3] } });
+    // Invert the padded plot scales. Relative movement keeps a horizontal
+    // drag from changing F1 when the pointer catches the edge of a dot.
+    const [x, y] = pointerPosition(e);
+    const info = VOWEL_INFO[dragging.name];
+    const dx = (x - dragging.mx) / (canvas.width - 2 * VOWEL_PAD_X);
+    const dy = (y - dragging.my) / (canvas.height - 2 * VOWEL_PAD_Y);
+    const m2 = Math.max(0.6, Math.min(1.6, dragging.m2 - dx / VOWEL_SCALE));
+    const m1 = Math.max(0.6, Math.min(1.6, dragging.m1 + dy / VOWEL_SCALE));
+    voice.configure({ vowels: { [dragging.name]: [m1, m2, dragging.m3] } });
     $("vowelReadout").textContent = `/${info.ipa}/ as in "${info.word}": F1 ×${m1.toFixed(2)}, F2 ×${m2.toFixed(2)}`;
     markCustomCard();
+    syncSliders(voice.settings, $("vowelEditor"));
     drawVowelSpace();
   });
 
   canvas.addEventListener("pointerup", () => {
     if (!dragging) return;
-    const v = dragging;
+    const v = dragging.name;
     dragging = null;
+    rememberTrainedVoice();
+    updateApiSnippet();
     previewShortPhrase(VOWEL_INFO[v].word);
   });
+  canvas.addEventListener("pointercancel", () => { dragging = null; });
 }
 
 // ============================================================================
@@ -2929,33 +3183,8 @@ function synthesizeCurrentText(labelPrefix = "") {
   let speech;
   try {
     if (studioMode === "sing") {
-      const bpm = Number($("singBpmInput").value) || 104;
-      const transpose = Number($("singTransposeInput").value) || 0;
-      if (singSubView === "solo") {
-        speech = voice.sing({
-          bpm,
-          transpose,
-          notes: $("soloNotesInput").value,
-          lyrics: $("soloLyricsInput").value,
-        });
-      } else if (singSubView === "raw") {
-        speech = voice.singChorus($("rawScoreInput").value);
-      } else {
-        const activeParts = chorusPartsState.filter((p) => p.active && p.notes.trim());
-        const sharedLyrics = $("chorusLyricsInput").value;
-        speech = voice.singChorus({
-          bpm,
-          parts: activeParts.map((p) => ({
-            name: p.name,
-            ...(p.voice && p.voice !== "current" ? { voice: p.voice } : {}),
-            gain: p.gain,
-            transpose,
-            notes: p.notes,
-            lyrics: sharedLyrics,
-          })),
-        });
-      }
-    } else if (studioMode === "script" || /\[[a-zA-Z_/]/.test($("text").value)) {
+      speech = singSubView === "solo" ? voice.sing(songSettings()) : voice.singChorus(songSettings());
+    } else if (isScript()) {
       speech = voice.speakScript($("text").value);
     } else {
       speech = voice.speak($("text").value);
@@ -2966,7 +3195,6 @@ function synthesizeCurrentText(labelPrefix = "") {
   }
   const ms = Math.max(0.2, performance.now() - t0);
   lastSpeech = speech;
-  $("download").disabled = speech.samples.length === 0;
 
   if (speech.samples.length === 0) {
     $("status").textContent = "Nothing to say yet. Type some words first.";
@@ -2986,14 +3214,18 @@ function synthesizeCurrentText(labelPrefix = "") {
   const rtfText = rtfRaw >= 10 ? `${Math.round(rtfRaw)}×` : `${rtfRaw.toFixed(1)}×`;
   $("perfBadge").textContent = `24 kHz mono, ${rtfText} real time`;
   const overlayMode = $("overlaySelect")?.value || "none";
+  const neural = NEURAL_MODELS[overlayMode];
   const modeDesc = studioMode === "sing"
     ? (singSubView === "chorus" ? `${chorusPartsState.filter((p) => p.active).length}-part chorus` : "sung melody")
-    : (speech.segments && speech.segments.length > 1
-        ? `${speech.segments.length} script cues`
-        : (overlayMode === "neural" && voice.hasOverlay()
-            ? "neural CPU voice"
-            : (voice.settings.folds ? "simulated folds" : "equation pulse")));
-  const overlaySuffix = overlayMode === "bark" && voice.hasOverlay() ? " + Bark overlay" : "";
+    : speech.segments?.length
+      ? `${speech.segments.length} script ${speech.segments.length === 1 ? "cue" : "cues"}`
+      : voice.settings.whisper ? "physical whisper"
+      : neural && voice.hasOverlay() ? `${neural.name} voice with tract resonances`
+      : voice.settings.folds ? "simulated folds"
+      : voice.settings.tractDetail && voice.settings.expressiveness ? "neural pulse" : "equation pulse";
+  const overlaySuffix = studioMode === "sing" || !voice.hasOverlay() ? ""
+    : overlayMode === "tract" ? (bypassed ? ", model bypassed" : ", model " + $("modelStrength").value + "%")
+    : overlayMode === "bark" ? " + Bark overlay" : "";
   $("status").textContent = `${labelPrefix}${speech.duration.toFixed(2)} s rendered in ${ms.toFixed(1)} ms, ${rtfText} real time (${modeDesc}${overlaySuffix})`;
   const showIpa = phoneticMode === "ipa" || studioMode !== "speech";
   $("ipa").classList.toggle("arpa", !showIpa);
@@ -3006,30 +3238,43 @@ function synthesizeCurrentText(labelPrefix = "") {
 }
 
 function speak(offsetSec = 0) {
+  if ($("speak").disabled) return;
+  clearTimeout(autoSpeakTimer);
   stopPlayback(true);
   const speech = synthesizeCurrentText();
   if (speech) playBufferFrom(speech, offsetSec);
 }
 
 function runFoldComparison() {
+  if (studioMode === "speech" && NEURAL_MODELS[$("overlaySelect").value] && voice.hasOverlay()) {
+    $("status").textContent = "Choose a vocal tract or Bark polish option to compare vocal fold sources in speech.";
+    return;
+  }
   stopPlayback(true);
-  const originalFolds = voice.settings.folds;
-  voice.configure({ folds: false });
-  syncControls();
-  const spEq = synthesizeCurrentText("Equation pulse, 1 of 2: ");
+  function render(folds, label) {
+    const originalFolds = voice.settings.folds;
+    const named = voice.voices();
+    try {
+      voice.configure({ folds });
+      for (const [name, settings] of Object.entries(named)) {
+        voice.registerVoice(name, { ...settings, folds });
+      }
+      return synthesizeCurrentText(label);
+    } finally {
+      voice.configure({ folds: originalFolds });
+      for (const [name, settings] of Object.entries(named)) voice.registerVoice(name, settings);
+    }
+  }
+  const spEq = render(false, "Equation pulse, 1 of 2 · ");
   if (!spEq) return;
 
   compareQueue = [
     () => {
-      voice.configure({ folds: true });
-      syncControls();
-      const spFolds = synthesizeCurrentText("Simulated folds, 2 of 2: ");
+      const spFolds = render(true, "Simulated folds, 2 of 2 · ");
       compareQueue = [
         () => {
-          voice.configure({ folds: originalFolds });
-          syncControls();
           stopPlayback();
-          $("status").textContent = "Compared: the equation pulse, then the simulated folds.";
+          $("status").textContent = "Played the equation pulse followed by the simulated folds.";
         },
       ];
       if (spFolds) playBufferFrom(spFolds, 0);
@@ -3084,11 +3329,37 @@ async function main() {
   renderChorusTracks();
   $("rawScoreInput").value = buildSoloDslFromState();
   populateSliders("slidersEssentials", SLIDERS_ESSENTIALS);
+  populateSliders("slidersFormants", SLIDERS_FORMANTS);
   populateSliders("slidersPhysics", SLIDERS_PHYSICS);
   populateSliders("slidersToneMacro", SLIDERS_TONE_MACRO);
   buildEqBars();
+  buildSoundEditor();
   setupVowelCanvasInteraction();
-  syncControls("male");
+  if (globalThis.studioAssets) {
+    for (const option of Array.from($("overlaySelect").options)) {
+      if (!["none", "tract"].includes(option.value)) option.remove();
+    }
+  }
+  // A script can use any character before their card has been clicked.
+  const trained = await Promise.allSettled(CHARACTERS.map(async ([id, title]) => {
+    const profile = await readProfile(id);
+    characterDefaults.set(`profile:${id}`, voice.registerVoice(title.toLowerCase(), profile));
+    return profile;
+  }));
+  if (!globalThis.studioAssets) {
+    $("overlaySelect").value = "neural";
+    voice.configure("male");
+    baseSettingsSnapshot = structuredCloneSettings(voice.settings);
+    syncControls("male");
+  } else if (trained[0].status === "fulfilled") {
+    applyProfileObject(trained[0].value, "Ryan", "profile:qwen_male");
+  } else {
+    syncControls("male");
+  }
+  await loadOverlay();
+  if (trained.some(r => r.status === "rejected")) {
+    $("profileStatus").textContent = "Some trained settings could not load. Select a voice to retry.";
+  }
   updateLivePhonetics();
   updateCustomWordInspector();
   updateApiSnippet();
@@ -3193,7 +3464,7 @@ async function main() {
       for (const pane of document.querySelectorAll(".tab-pane")) {
         pane.classList.toggle("active", pane.id === btn.dataset.tab);
       }
-      if (btn.dataset.tab === "tabToneVowels") drawVowelSpace();
+      if (btn.dataset.tab === "tabSounds") drawVowelSpace();
     };
   }
 
@@ -3279,54 +3550,31 @@ async function main() {
   // Transport controls
   $("speak").onclick = () => speak(0);
   $("stop").onclick = () => stopPlayback(true);
-  const overlayCache = {};
-  $("overlaySelect").onchange = async (e) => {
-    const mode = e.target.value;
-    voice.clearOverlay();
-    if (mode === "none") {
-      $("status").textContent = "Overlay disabled (100% pure vocal-tract DSP).";
-      if (lastSpeech) scheduleAutoSpeak();
-      return;
-    }
-    $("overlaySelect").disabled = true;
-    try {
-      if (mode === "bark") {
-        $("status").textContent = "Loading Bark spectral polish overlay (185 KB per voice)…";
-        for (const gender of ["male", "female"]) {
-          if (!overlayCache[gender]) {
-            const res = await fetch(`../overlays/${gender}.ttso`);
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            overlayCache[gender] = new Uint8Array(await res.arrayBuffer());
-          }
-          voice.loadOverlay(overlayCache[gender]);
-        }
-        $("status").textContent = "Bark polish overlay ready (185 KB INT8 spectral polish).";
-      } else if (mode === "neural") {
-        $("status").textContent = "Loading neural voices and sound effects…";
-        // Let the browser cache this asset. Keeping another copy in JS
-        // would cost as much as the entire download while the voice runs.
-        const res = await fetch("../overlays/neural.ttsn");
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const model = await res.arrayBuffer();
-        const tLoad = performance.now();
-        voice.loadOverlay(model);
-        const loadMs = (performance.now() - tLoad).toFixed(0);
-        const size = (model.byteLength / 1048576).toFixed(2);
-        $("status").textContent = `Both neural voices and sound effects are ready. Loaded ${size} MiB in ${loadMs} ms on CPU.`;
-      }
-      if (lastSpeech || $("autoSpeakCheck").checked) speak(0);
-    } catch (err) {
-      e.target.value = "none";
-      voice.clearOverlay();
-      $("status").textContent = `Could not load voice overlay: ${err.message}`;
-    } finally {
-      $("overlaySelect").disabled = false;
-    }
+  $("overlaySelect").onchange = async () => {
+    bypassed = false;
+    await loadOverlay();
+    scheduleAutoSpeak();
+  };
+  const strength = $("modelStrength");
+  strength.oninput = () => {
+    updateModel();
+    scheduleAutoSpeak();
+  };
+  strength.ondblclick = () => {
+    strength.value = 38;
+    strength.oninput();
+  };
+  $("bypassBtn").onclick = () => {
+    bypassed = !bypassed;
+    updateModel();
+    speak(0);
   };
   $("retake").onclick = () => {
     const nextSeed = Math.floor(Math.random() * 1e9);
     voice.configure({ seed: nextSeed });
     $("seedInput").value = nextSeed;
+    rememberTrainedVoice();
+    updateApiSnippet();
     speak(0);
   };
   $("compareBtn").onclick = runFoldComparison;
@@ -3349,25 +3597,15 @@ async function main() {
   });
 
   // Gender, Reset, Source & Preset controls
-  $("male").onclick = () => {
-    clearStickySegment();
-    voice.setGender("male");
-    baseSettingsSnapshot = structuredCloneSettings(voice.settings);
-    syncControls("male");
-    scheduleAutoSpeak();
-  };
-  $("female").onclick = () => {
-    clearStickySegment();
-    voice.setGender("female");
-    baseSettingsSnapshot = structuredCloneSettings(voice.settings);
-    syncControls("female");
-    scheduleAutoSpeak();
-  };
+  $("male").onclick = () => selectBuiltinPreset("male");
+  $("female").onclick = () => selectBuiltinPreset("female");
   $("randomVoiceBtn").onclick = (e) => {
     clearStickySegment();
     const opts = e.shiftKey ? { gender: voice.settings.gender } : undefined;
     const prof = voice.randomize(opts);
     baseSettingsSnapshot = structuredCloneSettings(prof);
+    selection++;
+    baseLabel = "Random";
     syncControls("");
     const nextIdx = pinnedVoiceCounter + 1;
     $("profileStatus").textContent = `A new ${prof.gender} voice: ${Math.round(prof.pitchHz)} Hz, ${prof.tractLengthCm.toFixed(1)} cm tract. Pin it to keep it as [voice_${nextIdx}].`;
@@ -3389,6 +3627,7 @@ async function main() {
     card.innerHTML = voiceCardHtml(label, [`${Math.round(saved.pitchHz)} Hz`, saved.gender], saved.pitchHz);
     card.title = `Use as [${id}] in dialogue and chorus`;
     card.onclick = () => {
+      selection++;
       clearStickySegment();
       voice.configure(id);
       baseSettingsSnapshot = structuredCloneSettings(voice.settings);
@@ -3397,6 +3636,7 @@ async function main() {
       scheduleAutoSpeak();
     };
     $("pinnedCards").append(card);
+    baseSettingsSnapshot = structuredCloneSettings(saved);
     highlightActiveCard(id);
 
     // Add `[voice_N]` tag pill to Scripted Dialogue toolbar & Chorus voice selector!
@@ -3422,13 +3662,14 @@ async function main() {
     $("profileStatus").textContent = `Pinned as ${label}. Use it as [${id}] in dialogue and chorus.`;
   };
   $("resetVoiceBtn").onclick = () => {
-    if (activeCardId && activeCardId.startsWith("profile:")) {
-      const id = activeCardId.slice(8);
-      const found = PROFILES.find((p) => p[0] === id);
-      loadBuiltinProfile(id, found ? found[1] : id, activeCardId);
-    } else {
-      selectBuiltinPreset(activeCardId || voice.settings.gender);
-    }
+    selection++;
+    clearStickySegment();
+    voice.configure({ preset: baseSettingsSnapshot.gender, ...baseSettingsSnapshot });
+    $("modelStrength").value = 38;
+    bypassed = false;
+    syncControls(activeCardId);
+    updateModel();
+    scheduleAutoSpeak();
   };
   $("preset").onchange = (e) => {
     const id = e.target.value;
@@ -3463,11 +3704,10 @@ async function main() {
     scheduleAutoSpeak();
   };
   $("resetVowelsBtn").onclick = () => {
-    const neutral = {};
-    for (const v of TTS.vowelNames()) neutral[v] = [1, 1, 1];
-    voice.configure({ vowels: neutral });
-    $("vowelReadout").textContent = "The vowels are back where this voice has them.";
-    drawVowelSpace();
+    const vowels = Object.fromEntries(TTS.vowelNames().map(id => [id, baseSettingsSnapshot.vowels?.[id] || [1, 1, 1]]));
+    voice.configure({ vowels });
+    $("vowelReadout").textContent = "Vowel resonances restored for this voice.";
+    syncControls();
     scheduleAutoSpeak();
   };
 
@@ -3522,8 +3762,10 @@ async function main() {
 
   // WAV download & JSON profiles
   $("download").onclick = () => {
-    if (!lastSpeech) return;
-    const wavBytes = encodeWav(lastSpeech.samples, lastSpeech.sampleRate);
+    stopPlayback(true);
+    const speech = synthesizeCurrentText();
+    if (!speech) return;
+    const wavBytes = encodeWav(speech.samples, speech.sampleRate);
     const url = URL.createObjectURL(new Blob([wavBytes], { type: "audio/wav" }));
     Object.assign(document.createElement("a"), {
       href: url,
@@ -3532,20 +3774,25 @@ async function main() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  $("saveProfile").onclick = () => {
-    const { volume, variation, seed, ...profile } = voice.settings;
+  function downloadSettings(profile, kind) {
     const url = URL.createObjectURL(
       new Blob([JSON.stringify(profile, null, 2)], { type: "application/json" })
     );
     Object.assign(document.createElement("a"), {
       href: url,
-      download: `voice-${voice.gender}.json`,
+      download: `${kind}-${voice.gender}.json`,
     }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
+  }
+  $("saveProfile").onclick = () => downloadSettings(voice.settings, "voice");
+  $("saveSetup").onclick = () => downloadSettings({
+    studioVersion: 1, voice: voice.settings,
+    speaker: trainedNames[activeCardId] || null,
+    model: $("overlaySelect").value, strength: Number($("modelStrength").value), bypassed,
+  }, "setup");
 
   $("copyProfileBtn").onclick = async () => {
-    const { volume, variation, seed, ...profile } = voice.settings;
+    const profile = voice.settings;
     await navigator.clipboard.writeText(JSON.stringify(profile, null, 2));
     $("profileStatus").textContent = "This voice is on the clipboard as JSON.";
   };
@@ -3555,7 +3802,26 @@ async function main() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      applyProfileObject(JSON.parse(await file.text()), file.name, "");
+      const data = JSON.parse(await file.text());
+      const setup = data.studioVersion === 1;
+      if (setup) {
+        if (!Array.from($("overlaySelect").options).some(o => o.value === data.model)) {
+          throw new Error("This model is unavailable here. Try the hosted studio.");
+        }
+        if (!Number.isInteger(data.strength) || data.strength < 0 || data.strength > 100 ||
+            typeof data.bypassed !== "boolean") throw new Error("Invalid model settings.");
+      }
+      selection++;
+      const card = setup && Object.keys(trainedNames).find(id => trainedNames[id] === data.speaker);
+      applyProfileObject(setup ? data.voice : data, file.name, card || "");
+      if (setup) {
+        $("modelStrength").value = data.strength;
+        bypassed = data.bypassed;
+        if ($("overlaySelect").value !== data.model) {
+          $("overlaySelect").value = data.model;
+          await loadOverlay();
+        } else updateModel();
+      }
       scheduleAutoSpeak();
     } catch (err) {
       $("profileStatus").textContent = `${file.name} could not be used: ${err.message}`;

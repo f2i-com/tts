@@ -1,9 +1,16 @@
 //! Optional lightweight client-CPU spectral polish overlay (`DynamicBarkF0Net`).
 //!
-//! Zero external crates or imports: unpacks quantized INT8 `.ttso` overlay weights
-//! (~185 KB per voice) and applies a frame-synchronous 200 Hz (5 ms hop) dynamic
+//! Unpacks quantized `.ttso` overlay weights (v1 per voice, v2 through v6 shared)
+//! without external dependencies and applies a frame-synchronous 200 Hz (5 ms hop) dynamic
 //! 48-Bark spectral envelope refinement conditioned on the audio + pitch/voicing.
-//! When no overlay is loaded, the synthesizer remains 100% pure vocal-tract DSP.
+//! TTSO v3 also predicts voiced pulse shape, aspiration and local pitch movement.
+//! V4 packs only the pulse predictor into six bits per weight.
+//! V5 adds a second, complex-valued correction conditioned on the rendered audio.
+//! V6 adds a smaller refiner trained on the complete v5 output.
+//! The physical renderer has its own optional filter, independent of these overlays.
+
+mod excitation;
+mod refiner;
 
 use crate::config::Gender;
 use crate::frames::Frame;
@@ -18,9 +25,9 @@ const WIN_LEN: usize = 480;
 const HOP: usize = SAMPLES_PER_FRAME; // 120 (exact 5 ms at 24 kHz, 4x COLA with 480-sample Hann)
 const N_BARK: usize = 48;
 const IN_CH: usize = N_BARK + 2; // 48 Bark + log(f0) + voicing
-const EXP_DIM: usize = 96;
-const EXP_LAYERS: usize = 4;
-const EXP_MLP: usize = EXP_DIM * 2; // 192
+const TRACT_CHANNELS: usize = N_BARK + 7 + crate::phone::Ph::Y as usize + 1;
+const TRACT_DIM: usize = 160;
+const TRACT_LAYERS: usize = 8;
 const TTSO_MAGIC: &[u8; 4] = b"TTSO";
 const SR_F32: f32 = 24_000.0;
 
@@ -64,6 +71,7 @@ struct ConvBlock {
 
 /// Decoded client-CPU neural vocal polish overlay (loaded from `.ttso` binary bytes).
 pub struct VoiceOverlay {
+    channels: usize,
     pub gender: OverlayGender,
     pub dim: usize,
     pub layers: usize,
@@ -80,6 +88,8 @@ pub struct VoiceOverlay {
     norm1_b: Vec<f32>,
     head_w: Vec<f32>, // [N_BARK * dim]
     head_b: Vec<f32>, // [N_BARK]
+    excitation: Option<excitation::Head>,
+    refiners: Vec<refiner::Refiner>,
 }
 
 struct ByteReader<'a> {
@@ -110,6 +120,25 @@ impl<'a> ByteReader<'a> {
     fn u32(&mut self) -> Result<u32, String> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn blocks(&mut self, dim: usize, layers: usize) -> Result<Vec<ConvBlock>, String> {
+        let mlp = dim * 2;
+        let mut blocks = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            blocks.push(ConvBlock {
+                dw_w: self.vec_f32(dim * 3)?,
+                dw_b: self.vec_f32(dim)?,
+                norm_w: self.vec_f32(dim)?,
+                norm_b: self.vec_f32(dim)?,
+                pw1_w: self.mat_q8(mlp, dim)?,
+                pw1_b: self.vec_f32(mlp)?,
+                pw2_w: self.mat_q8(dim, mlp)?,
+                pw2_b: self.vec_f32(dim)?,
+                gamma: self.vec_f32(dim)?,
+            });
+        }
+        Ok(blocks)
     }
 
     fn f32(&mut self) -> Result<f32, String> {
@@ -144,9 +173,36 @@ impl<'a> ByteReader<'a> {
         }
         Ok(out)
     }
+
+    // Four little-endian two's-complement codes per three bytes. Both
+    // fixed excitation layer widths are multiples of four. Decode once
+    // at load so the existing SIMD projection path is unchanged.
+    fn mat_q6(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, String> {
+        debug_assert!(cols > 0 && cols % 4 == 0);
+        let stride = cols / 4 * 3;
+        let packed = self.take(rows * stride)?;
+        let scales = self.vec_f32(rows)?;
+        let mut out = Vec::with_capacity(rows * cols);
+        for (row, scale) in packed.chunks_exact(stride).zip(scales) {
+            for b in row.chunks_exact(3) {
+                let mut bits = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+                for _ in 0..4 {
+                    let q = ((bits as u8) << 2) as i8 >> 2;
+                    out.push(f32::from(q) * scale);
+                    bits >>= 6;
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl VoiceOverlay {
+    /// The shared model learns from speech and should bypass songs and effects.
+    pub(crate) fn speech_only(&self) -> bool {
+        self.channels == TRACT_CHANNELS
+    }
+
     /// Parses a `.ttso` binary overlay payload.
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
         let mut r = ByteReader { data, pos: 0 };
@@ -154,32 +210,31 @@ impl VoiceOverlay {
             return Err("invalid overlay header (expected TTSO)".into());
         }
         let version = r.u32()?;
-        if version != 1 {
-            return Err(format!("unsupported overlay version {version}"));
-        }
+        let (expected_dim, expected_layers, channels) = match version {
+            1 => (96, 4, IN_CH),
+            2..=6 => (TRACT_DIM, TRACT_LAYERS, TRACT_CHANNELS),
+            _ => return Err(format!("unsupported overlay version {version}")),
+        };
         let gender = OverlayGender::from_u8(r.u8()?)?;
         let layers = r.u8()? as usize;
         let dim = r.u16()? as usize;
-        if dim != EXP_DIM || layers != EXP_LAYERS {
-            return Err(format!(
-                "unsupported overlay architecture dim={dim} layers={layers} (expected {EXP_DIM}x{EXP_LAYERS})"
-            ));
+        if dim != expected_dim
+            || layers != expected_layers
+            || (version >= 2 && gender != OverlayGender::Any)
+        {
+            return Err(format!("unsupported v{version} overlay architecture dim={dim} layers={layers}"));
         }
         let max_log = r.f32()?;
         let f0_log_ref = r.f32()?;
         let default_strength = r.f32()?.clamp(0.0, 1.0);
 
-        // in_proj.weight stored row-wise as [dim, IN_CH * 3]
-        let in_raw = r.mat_q8(dim, IN_CH * 3)?;
-        let mut in_proj_taps = [
-            vec![0.0f32; dim * IN_CH],
-            vec![0.0f32; dim * IN_CH],
-            vec![0.0f32; dim * IN_CH],
-        ];
+        // in_proj.weight stored row-wise as [dim, channels * 3]
+        let in_raw = r.mat_q8(dim, channels * 3)?;
+        let mut in_proj_taps: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0f32; dim * channels]);
         for o in 0..dim {
-            for c in 0..IN_CH {
+            for c in 0..channels {
                 for tap in 0..3 {
-                    in_proj_taps[tap][o * IN_CH + c] = in_raw[(o * IN_CH + c) * 3 + tap];
+                    in_proj_taps[tap][o * channels + c] = in_raw[(o * channels + c) * 3 + tap];
                 }
             }
         }
@@ -187,26 +242,29 @@ impl VoiceOverlay {
         let norm0_w = r.vec_f32(dim)?;
         let norm0_b = r.vec_f32(dim)?;
 
-        let mut blocks = Vec::with_capacity(layers);
-        for _ in 0..layers {
-            blocks.push(ConvBlock {
-                dw_w: r.vec_f32(dim * 3)?,
-                dw_b: r.vec_f32(dim)?,
-                norm_w: r.vec_f32(dim)?,
-                norm_b: r.vec_f32(dim)?,
-                pw1_w: r.mat_q8(EXP_MLP, dim)?,
-                pw1_b: r.vec_f32(EXP_MLP)?,
-                pw2_w: r.mat_q8(dim, EXP_MLP)?,
-                pw2_b: r.vec_f32(dim)?,
-                gamma: r.vec_f32(dim)?,
-            });
-        }
+        let blocks = r.blocks(dim, layers)?;
         let norm1_w = r.vec_f32(dim)?;
         let norm1_b = r.vec_f32(dim)?;
         let head_w = r.mat_q8(N_BARK, dim)?;
         let head_b = r.vec_f32(N_BARK)?;
 
+        let excitation = if version >= 3 {
+            Some(excitation::Head::read(&mut r, version >= 4)?)
+        } else {
+            None
+        };
+        // Each version since v4 appends a stage. Widths are fixed by
+        // the format and never supplied by the file.
+        let widths = &[224, 192][..version.saturating_sub(4) as usize];
+        let mut refiners = Vec::with_capacity(widths.len());
+        for &width in widths {
+            refiners.push(refiner::Refiner::read(&mut r, width)?);
+        }
+        if version >= 2 && (r.pos != data.len() || !(0.0..=3.0).contains(&max_log)) {
+            return Err(format!("invalid TTSO v{version} overlay length or gain"));
+        }
         Ok(VoiceOverlay {
+            channels,
             gender,
             dim,
             layers,
@@ -222,6 +280,8 @@ impl VoiceOverlay {
             norm1_b,
             head_w,
             head_b,
+            excitation,
+            refiners,
         })
     }
 }
@@ -415,6 +475,71 @@ fn matvec(w: &[f32], b: &[f32], x: &[f32], out: &mut [f32]) {
     }
 }
 
+fn project(w: &[f32], bias: &[f32], x: &[f32], out: &mut [f32], tiled: bool) {
+    let cols = w.len() / bias.len();
+    let rows = bias.len();
+    if tiled && x.len() == 4 * cols {
+        for i in (0..rows).step_by(2) {
+            let dots = crate::neural::dot_tile(&w[i * cols..], x, cols, cols);
+            for j in 0..4 {
+                out[j * rows + i] = dots[0][j] + bias[i];
+                out[j * rows + i + 1] = dots[1][j] + bias[i + 1];
+            }
+        }
+    } else {
+        // Keep the original accumulation order for v1 overlays.
+        for (input, output) in x.chunks_exact(cols).zip(out.chunks_exact_mut(rows)) {
+            matvec(w, bias, input, output);
+        }
+    }
+}
+
+fn process_blocks(h: &mut Vec<f32>, dim: usize, blocks: &[ConvBlock], detail: bool, dilations: &[usize]) {
+    let t_f = h.len() / dim;
+    let mut next_h = vec![0.0f32; t_f * dim];
+    // Work in tiles of four time steps to share the two large projections
+    // across frames. Only the residual buffers grow with utterance length.
+    let mut filtered = vec![0.0; 4 * dim];
+    let mut mid = vec![0.0; 4 * dim * 2];
+    for (layer, blk) in blocks.iter().enumerate() {
+        let dilation = dilations[layer % dilations.len()];
+        for start in (0..t_f).step_by(4) {
+            let n = (t_f - start).min(4);
+            let inputs = &mut filtered[..n * dim];
+            for (j, row) in inputs.chunks_exact_mut(dim).enumerate() {
+                let t = start + j;
+                for c in 0..dim {
+                    let mut v = blk.dw_b[c];
+                    let wb = c * 3;
+                    if t >= dilation {
+                        v += h[(t - dilation) * dim + c] * blk.dw_w[wb];
+                    }
+                    v += h[t * dim + c] * blk.dw_w[wb + 1];
+                    if t + dilation < t_f {
+                        v += h[(t + dilation) * dim + c] * blk.dw_w[wb + 2];
+                    }
+                    row[c] = v;
+                }
+                layer_norm(row, &blk.norm_w, &blk.norm_b);
+            }
+            let hidden = &mut mid[..n * dim * 2];
+            let range = start * dim..(start + n) * dim;
+            let dst = &mut next_h[range.clone()];
+            project(&blk.pw1_w, &blk.pw1_b, inputs, hidden, detail);
+            for v in hidden.iter_mut() {
+                *v = gelu_f32(*v);
+            }
+            project(&blk.pw2_w, &blk.pw2_b, hidden, dst, detail);
+            for (row, skip) in dst.chunks_exact_mut(dim).zip(h[range].chunks_exact(dim)) {
+                for c in 0..dim {
+                    row[c] = skip[c] + row[c] * blk.gamma[c];
+                }
+            }
+        }
+        std::mem::swap(h, &mut next_h);
+    }
+}
+
 /// Applies the overlay in-place to 24 kHz mono `samples`, using pitch & voicing from `frames`.
 pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], strength_override: Option<f32>) {
     if samples.len() < 120 || frames.is_empty() {
@@ -425,7 +550,13 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
         return;
     }
 
-    let rms_in = (samples.iter().map(|&v| v * v).sum::<f32>() / samples.len() as f32 + 1e-9).sqrt();
+    let detail = overlay.speech_only();
+    // A whisper has no voiced drive, even in a mixed dialogue.
+    if detail && !frames.iter().any(|f| f.av + f.avb > 0.01) {
+        return;
+    }
+    let channels = overlay.channels;
+    let rms_in = (samples.iter().map(|&v| v * v).sum::<f32>() / samples.len() as f32).sqrt();
     if rms_in < 1e-5 {
         return;
     }
@@ -438,56 +569,23 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
     let n_stft = t_f + 1;
 
     // 1. Reflect-padded buffer matching `torch.stft(..., center=True)`
-    let mut sig = Vec::with_capacity(l_pad + N_FFT);
-    let reflect_idx = |idx: isize, len: usize| -> usize {
-        if len <= 1 {
-            return 0;
-        }
-        let mut p = idx;
-        let span = (len as isize) - 1;
-        while p < 0 || p > span {
-            if p < 0 {
-                p = -p;
-            }
-            if p > span {
-                p = 2 * span - p;
-            }
-        }
-        p as usize
-    };
-    let sample_padded = |i: usize| -> f32 { if i < orig_len { samples[i] } else { 0.0 } };
-    for i in 0..HALF_FFT {
-        let ri = reflect_idx((HALF_FFT - i) as isize, l_pad);
-        sig.push(sample_padded(ri));
-    }
-    for i in 0..l_pad {
-        sig.push(sample_padded(i));
-    }
-    for i in 0..HALF_FFT {
-        let ri = reflect_idx((l_pad as isize) - 2 - (i as isize), l_pad);
-        sig.push(sample_padded(ri));
-    }
+    let sig = refiner::pad(samples);
 
-    // 2. STFT analysis -> complex spectrum `[n_stft, 257]` + 200 Hz Bark+F0+voicing features `[t_f, 50]`
+    // 2. STFT analysis -> complex spectrum `[n_stft, 257]` + 200 Hz Bark+F0+voicing features `[t_f, channels]`
     let mut spec_re = vec![0.0f32; n_stft * N_BINS];
     let mut spec_im = vec![0.0f32; n_stft * N_BINS];
-    let mut feats = vec![0.0f32; t_f * IN_CH];
+    let mut feats = vec![0.0f32; t_f * channels];
     let mut re = [0.0f32; N_FFT];
     let mut im = [0.0f32; N_FFT];
 
     for t in 0..n_stft {
-        let off = t * HOP;
-        for i in 0..N_FFT {
-            re[i] = sig[off + i] * dsp.win[i];
-            im[i] = 0.0;
-        }
-        fft_512(dsp, &mut re, &mut im);
+        refiner::spectrum(dsp, &sig[t * HOP..], &mut re, &mut im);
         let base = t * N_BINS;
         spec_re[base..base + N_BINS].copy_from_slice(&re[..N_BINS]);
         spec_im[base..base + N_BINS].copy_from_slice(&im[..N_BINS]);
 
         if t < t_f {
-            let f_base = t * IN_CH;
+            let f_base = t * channels;
             let mut mag2 = [0.0f32; N_BINS];
             for b in 0..N_BINS {
                 let r = re[b];
@@ -506,13 +604,26 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
             let voicing = if (fr.av + 0.7 * fr.avb) > 0.2 { 1.0 } else { 0.0 };
             feats[f_base + N_BARK] = (fr.f0 as f32).max(50.0).ln() - overlay.f0_log_ref;
             feats[f_base + N_BARK + 1] = voicing;
+            if detail {
+                // Matches features() and controls() in tools/fit_tract_overlay.py.
+                let row = &mut feats[f_base..f_base + channels];
+                for v in &mut row[..N_BARK] {
+                    *v /= 3.0;
+                }
+                row[N_BARK + 1] = (fr.av + fr.avb * 0.7).clamp(0., 1.) as f32;
+                row[N_BARK + 2] = (fr.af * 2.2 + fr.ah * 1.8).clamp(0., 1.) as f32;
+                row[N_BARK + 3] = ((fr.f1 as f32 - 550.) / 320.).clamp(-2., 2.);
+                row[N_BARK + 4] = ((fr.f2 as f32 - 1650.) / 800.).clamp(-2., 2.);
+                row[N_BARK + 5] = ((fr.f3 as f32 - 2600.) / 600.).clamp(-2., 2.);
+                row[N_BARK + 6] = fr.jaw as f32;
+                row[N_BARK + 7 + fr.phone as usize] = 1.;
+            }
         }
     }
 
     // 3. ConvNeXt 1D forward pass at 200 Hz
     let dim = overlay.dim;
     let mut h = vec![0.0f32; t_f * dim];
-    let mut tmp_dim = vec![0.0f32; dim];
     for t in 0..t_f {
         let dst = &mut h[t * dim..(t + 1) * dim];
         dst.copy_from_slice(&overlay.in_proj_b);
@@ -521,19 +632,19 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
             if ti < 0 || ti >= t_f as isize {
                 continue;
             }
-            let x_slice = &feats[ti as usize * IN_CH..(ti as usize + 1) * IN_CH];
+            let x_slice = &feats[ti as usize * channels..(ti as usize + 1) * channels];
             let w_tap = &overlay.in_proj_taps[tap as usize];
             for o in 0..dim {
-                let row = &w_tap[o * IN_CH..(o + 1) * IN_CH];
+                let row = &w_tap[o * channels..(o + 1) * channels];
                 let mut acc0 = 0.0f32;
                 let mut acc1 = 0.0f32;
                 let mut c = 0usize;
-                while c + 2 <= IN_CH {
+                while c + 2 <= channels {
                     acc0 += row[c] * x_slice[c];
                     acc1 += row[c + 1] * x_slice[c + 1];
                     c += 2;
                 }
-                while c < IN_CH {
+                while c < channels {
                     acc0 += row[c] * x_slice[c];
                     c += 1;
                 }
@@ -543,37 +654,8 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
         layer_norm(dst, &overlay.norm0_w, &overlay.norm0_b);
     }
 
-    let mut next_h = vec![0.0f32; t_f * dim];
-    let mut mid = vec![0.0f32; EXP_MLP];
-    for blk in &overlay.blocks {
-        for t in 0..t_f {
-            // Depthwise k=3, pad=1
-            for c in 0..dim {
-                let mut v = blk.dw_b[c];
-                let wb = c * 3;
-                if t > 0 {
-                    v += h[(t - 1) * dim + c] * blk.dw_w[wb];
-                }
-                v += h[t * dim + c] * blk.dw_w[wb + 1];
-                if t + 1 < t_f {
-                    v += h[(t + 1) * dim + c] * blk.dw_w[wb + 2];
-                }
-                tmp_dim[c] = v;
-            }
-            layer_norm(&mut tmp_dim, &blk.norm_w, &blk.norm_b);
-            matvec(&blk.pw1_w, &blk.pw1_b, &tmp_dim, &mut mid);
-            for v in &mut mid {
-                *v = gelu_f32(*v);
-            }
-            let res_in = &h[t * dim..(t + 1) * dim];
-            let dst = &mut next_h[t * dim..(t + 1) * dim];
-            matvec(&blk.pw2_w, &blk.pw2_b, &mid, dst);
-            for c in 0..dim {
-                dst[c] = res_in[c] + dst[c] * blk.gamma[c];
-            }
-        }
-        std::mem::swap(&mut h, &mut next_h);
-    }
+    let dilations: &[usize] = if detail { &[1, 2, 4, 8] } else { &[1] };
+    process_blocks(&mut h, dim, &overlay.blocks, detail, dilations);
 
     let mut env = vec![0.0f32; n_stft * N_BARK];
     let mut env_row = [0.0f32; N_BARK];
@@ -583,10 +665,40 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
         matvec(&overlay.head_w, &overlay.head_b, frame_h, &mut env_row);
         let dst = &mut env[t * N_BARK..(t + 1) * N_BARK];
         for j in 0..N_BARK {
-            dst[j] = overlay.max_log * env_row[j].tanh() * strength;
+            let correction = overlay.max_log * env_row[j].tanh() * strength;
+            // Leave more of the physical vowel resonance intact. Moderate
+            // the correction around F2/F3 to keep transitions intelligible.
+            dst[j] = if detail {
+                let fr = &frames[t.min(frames.len() - 1)];
+                let band_gain = match j {
+                    0..=14 => 1.0,
+                    15..=31 => 0.72,
+                    _ => 0.85,
+                };
+                let phone_gain = if fr.phone.is_vowel() { 0.6 } else { 1.0 };
+                correction * band_gain * phone_gain
+            } else {
+                correction
+            };
         }
     }
-    // Replicate final frame onto trailing STFT frame T_f
+    let pulses = overlay.excitation.as_ref().map(|head| {
+        let mix = overlay.refiners.first().map_or(0., |r| r.mix * (strength / 0.38).min(1.));
+        let mut pulses = head.predict(&h, &feats, strength, mix);
+        // Centre the harmonic masks on the folds, not just the planned
+        // note. The network itself was fitted against the unmodified f0.
+        for (pulse, frame) in pulses.iter_mut().zip(frames) {
+            pulse.follow_pitch(frame);
+        }
+        excitation::connect(frames, &spec_re, &spec_im, &mut env[..t_f * N_BARK], strength);
+        excitation::balance(&mut pulses, frames, &spec_re, &spec_im, strength);
+        if mix > 0. {
+            excitation::preserve(&mut pulses, frames, mix);
+        }
+        excitation::replace(dsp, &pulses, &mut spec_re, &mut spec_im);
+        pulses
+    });
+    // Replicate the complete final correction onto the trailing STFT frame.
     let (head_env, tail_env) = env.split_at_mut(t_f * N_BARK);
     tail_env.copy_from_slice(&head_env[(t_f - 1) * N_BARK..]);
 
@@ -594,7 +706,6 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
     let total_ola = (n_stft - 1) * HOP + N_FFT;
     let mut ola_num = vec![0.0f32; total_ola];
     let mut ola_den = vec![0.0f32; total_ola];
-    let inv_nfft = 1.0 / (N_FFT as f32);
 
     for t in 0..n_stft {
         let sb = t * N_BINS;
@@ -611,32 +722,40 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
             // Conjugate X for iFFT = conj(fft(conj(X))) / N
             im[b] = -spec_im[sb + b] * g;
         }
-        im[0] = 0.0;
-        im[N_BINS - 1] = 0.0;
-        for b in 1..HALF_FFT {
-            re[N_FFT - b] = re[b];
-            im[N_FFT - b] = -im[b];
-        }
-        fft_512(dsp, &mut re, &mut im);
-
-        let ob = t * HOP;
-        for i in 0..N_FFT {
-            let w = dsp.win[i];
-            let s = re[i] * inv_nfft;
-            ola_num[ob + i] += s * w;
-            ola_den[ob + i] += w * w;
-        }
+        refiner::overlap_add(dsp, &mut re, &mut im, &mut ola_num[t * HOP..], &mut ola_den[t * HOP..]);
     }
 
     // 5. Crop back to original sample span + gentle RMS normalization
-    let mut sum2 = 0.0f32;
     for i in 0..orig_len {
         let den = ola_den[HALF_FFT + i].max(1e-11);
         let v = ola_num[HALF_FFT + i] / den;
         samples[i] = v;
-        sum2 += v * v;
     }
-    let rms_out = (sum2 / orig_len as f32 + 1e-9).sqrt();
+    if let Some(pulses) = pulses {
+        excitation::retime(&pulses, samples);
+    }
+    normalize(samples, rms_in);
+    // Each refiner sees the normalised, peak-limited output of its
+    // predecessor, using the same physical controls. Only v5 adds emphasis.
+    drop((h, sig, env, spec_re, spec_im, ola_num, ola_den));
+    for (stage, refiner) in overlay.refiners.iter().enumerate() {
+        let mix = refiner.mix * (strength / 0.38).min(1.4);
+        if mix > 0.0 {
+            refiner::apply(dsp, samples, &feats, refiner, mix, stage != 0);
+            if stage == 0 {
+                refiner::emphasis(samples, frames, mix);
+            } else {
+                refiner::steady(samples, frames, mix);
+            }
+            normalize(samples, rms_in);
+        }
+    }
+}
+
+fn normalize(samples: &mut [f32], rms_in: f32) {
+    let orig_len = samples.len();
+    let sum2 = samples.iter().map(|v| v * v).sum::<f32>();
+    let rms_out = (sum2 / orig_len as f32).sqrt();
     if rms_out > 1e-5 {
         let scale = rms_in / rms_out;
         for s in samples.iter_mut() {
@@ -701,6 +820,167 @@ mod tests {
     }
 
     #[test]
+    fn connected_speech_uses_only_local_dips_and_keeps_pauses_quiet() {
+        use crate::phone::Ph;
+        let mut frames = TTS::new(VoiceConfig::female()).speak("No.").frames;
+        frames.resize(15, frames[0].clone());
+        for frame in &mut frames {
+            frame.phone = Ph::S;
+        }
+        frames[0].phone = Ph::SIL;
+        frames[13].phone = Ph::N;
+        frames[14].phone = Ph::UW;
+        let mut real = vec![1.; frames.len() * N_BINS];
+        real[..N_BINS].fill(0.001);
+        real[6 * N_BINS..7 * N_BINS].fill(0.01);
+        let imag = vec![0.; real.len()];
+        let mut data = vec![0.; frames.len() * N_BARK];
+        excitation::connect(&frames, &real, &imag, &mut data, 0.);
+        assert!(data.iter().all(|&x| x == 0.));
+        excitation::connect(&frames, &real, &imag, &mut data, 0.38);
+        let row = |i: usize| &data[i * N_BARK..(i + 1) * N_BARK];
+        assert!(row(0).iter().chain(row(5)).all(|&x| x == 0.));
+        assert!(row(6).iter().all(|&x| x > 0. && x <= 0.375));
+        assert_eq!(row(13)[0], 0.);
+        assert!(row(13)[47] > row(14)[47] && row(14)[47] > 0.);
+    }
+
+    #[test]
+    fn six_bit_pulse_rows_decode_signed_limits_and_independent_scales() {
+        let mut data = vec![0xc0, 0x07, 0xfe, 0x81, 0x3f, 0xf0];
+        data.extend(0.5_f32.to_le_bytes());
+        data.extend(2_f32.to_le_bytes());
+        for end in 0..data.len() {
+            let mut r = ByteReader { data: &data[..end], pos: 0 };
+            assert!(r.mat_q6(2, 4).is_err());
+        }
+        let mut r = ByteReader { data: &data, pos: 0 };
+        assert_eq!(r.mat_q6(2, 4).unwrap(), [0., 15.5, -16., -0.5, 2., -4., 6., -8.]);
+        assert_eq!(r.pos, data.len());
+    }
+
+    #[test]
+    fn shared_overlay_versions_select_their_own_excitation_format() {
+        let trunk = &include_bytes!("../overlays/tract.ttso")[..943_768];
+        for (version, extra) in [(2_u32, 0), (3, 48_512), (4, 36_848)] {
+            let mut data = trunk.to_vec();
+            data[4..8].copy_from_slice(&version.to_le_bytes());
+            data.resize(trunk.len() + extra, 0);
+            let model = VoiceOverlay::from_bytes(&data).unwrap();
+            assert_eq!(model.excitation.is_some(), version >= 3);
+            assert!(VoiceOverlay::from_bytes(&data[..data.len() - 1]).is_err());
+            data.push(0);
+            assert!(VoiceOverlay::from_bytes(&data).is_err());
+        }
+    }
+
+    const V4_SIZE: usize = 980_616;
+    const V5_SIZE: usize = 2_454_412;
+    const V6_SIZE: usize = 3_570_832;
+
+    fn v5_prefix() -> Vec<u8> {
+        let mut data = include_bytes!("../overlays/tract.ttso")[..V5_SIZE].to_vec();
+        data[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn refiners_reject_invalid_lengths_and_calibration() {
+        let mut data = v5_prefix();
+        for (version, offset, size) in [(5_u32, V4_SIZE, V5_SIZE), (6, V5_SIZE, V6_SIZE)] {
+            data[4..8].copy_from_slice(&version.to_le_bytes());
+            data.resize(size, 0);
+            assert!(VoiceOverlay::from_bytes(&data[..size - 1]).is_err());
+            data.push(0);
+            assert!(VoiceOverlay::from_bytes(&data).is_err());
+            data.pop();
+            for mix in [f32::NAN, -0.1, 1.1] {
+                data[offset..offset + 4].copy_from_slice(&mix.to_le_bytes());
+                assert!(VoiceOverlay::from_bytes(&data).is_err());
+            }
+            data[offset..offset + 4].copy_from_slice(&0.5_f32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn zero_second_mix_recovers_v5_exactly() {
+        let speech = TTS::new(VoiceConfig::female()).speak("No.");
+        let start = speech.frames.iter().position(|f| f.av > 0.2).unwrap();
+        let frames = &speech.frames[start..start + 9];
+        let render = |data: &[u8]| {
+            let overlay = VoiceOverlay::from_bytes(data).unwrap();
+            let mut samples = speech.samples[start * HOP..(start + frames.len()) * HOP].to_vec();
+            apply(&overlay, &mut samples, frames, Some(0.38));
+            samples
+        };
+        let mut data = v5_prefix();
+        let baseline = render(&data);
+        data[4..8].copy_from_slice(&6_u32.to_le_bytes());
+        data.resize(V6_SIZE, 0);
+        assert_eq!(render(&data), baseline);
+        // A zero output logit opens the breath gate halfway.
+        data[V5_SIZE..V5_SIZE + 4].copy_from_slice(&0.5_f32.to_le_bytes());
+        let changed = render(&data);
+        assert_ne!(changed, baseline);
+        assert!(changed.iter().all(|x| x.is_finite() && x.abs() <= 0.98));
+    }
+
+    #[test]
+    fn shared_model_preserves_the_physical_signal_path() {
+        let bytes = include_bytes!("../overlays/tract.ttso");
+        assert!(bytes.len() + include_bytes!("render/tract_filter.bin").len()
+            + include_bytes!("render/sustain.bin").len()
+            + include_bytes!("render/delivery.bin").len()
+            + include_bytes!("render/conversation.bin").len()
+            + include_bytes!("render/expression.bin").len()
+            + include_bytes!("render/glide.bin").len()
+            + include_bytes!("render/drive.bin").len()
+            + include_bytes!("render/phonation.bin").len()
+            + include_bytes!("render/intonation.bin").len()
+            + include_bytes!("render/vibration.bin").len()
+            + include_bytes!("render/fold_context.bin").len()
+            + include_bytes!("render/cycles.bin").len()
+            + include_bytes!("render/texture.bin").len()
+            + include_bytes!("polish/harmonics.bin").len() < 5_000_000);
+        assert!(VoiceOverlay::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut invalid = bytes.to_vec();
+        invalid[8] = 0; // Shared overlays always support both speakers
+        assert!(VoiceOverlay::from_bytes(&invalid).is_err());
+
+        let mut voice = TTS::new(VoiceConfig::male());
+        assert_eq!(voice.load_overlay(bytes).unwrap(), OverlayGender::Any);
+        for mut cfg in [VoiceConfig::male(), VoiceConfig::female()] {
+            for folds in [false, true] {
+                cfg.folds = folds;
+                cfg.tract_detail = 0.35;
+                voice.config = cfg.clone();
+                let line = "Are we early?";
+                let plain = TTS::new(cfg.clone()).speak(line);
+                voice.set_overlay_strength(None);
+                let speech = voice.speak(line);
+                assert_eq!(speech.samples.len(), plain.samples.len());
+                assert_ne!(speech.samples, plain.samples);
+                assert!(speech.samples.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+                voice.set_overlay_strength(Some(0.));
+                assert_eq!(voice.speak(line).samples, plain.samples);
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_projection_matches_reference() {
+        let w: Vec<_> = (0..160*8).map(|i| (i as f32 / 13.0).sin()).collect();
+        let x: Vec<_> = (0..160*4).map(|i| (i as f32 / 9.0).cos()).collect();
+        let mut expected = [0.; 32];
+        let mut actual = [0.; 32];
+        for n in 1..=4 {
+            project(&w, &[0.1; 8], &x[..n*160], &mut expected[..n*8], false);
+            project(&w, &[0.1; 8], &x[..n*160], &mut actual[..n*8], true);
+            assert!(actual.iter().zip(expected).all(|(a,b)| (*a-b).abs() < 1e-5));
+        }
+    }
+
+    #[test]
     fn test_load_and_apply_overlays() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         for (file, cfg, expected_gender) in [
@@ -711,6 +991,10 @@ mod tests {
             let ov = VoiceOverlay::from_bytes(&bytes).expect("parse ttso");
             assert_eq!(ov.gender, expected_gender);
 
+            // A small DC offset below the silence gate must remain untouched.
+            let mut quiet = [0.000003; 480];
+            apply(&ov, &mut quiet, &[], None);
+            assert_eq!(quiet, [0.000003; 480]);
             let tts = TTS::new(cfg);
             let speech = tts.speak("Author of the danger trail, Philip Steels.");
             let mut polished = speech.samples.clone();

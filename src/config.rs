@@ -80,6 +80,10 @@ pub struct VoiceConfig {
     /// [`VOWEL_KEYS`] (1 = unchanged). This is where an accent and the shape of a particular
     /// mouth live; `tools/fit_voice.py` measures it from recordings.
     pub vowels: [[f64; 3]; VOWEL_COUNT],
+    /// Optional physical articulation by ARPAbet phone. For vowels, also add
+    /// the applicable "stress", "nuclear" and "final" rows. Each row holds
+    /// duration (% change), pitch (cents), level (tenths of a dB), onset (cents).
+    pub articulation: std::collections::BTreeMap<String, [i8; 4]>,
     /// Length of the pauses between phrases and sentences (1 = normal).
     pub pauses: f64,
     /// How audibly the speaker breathes in between sentences: 0 = silent, 0.25 = a barely
@@ -102,6 +106,8 @@ pub struct VoiceConfig {
     /// heard. 0 = none (a formant synthesizer's usual dull vowels), 1 = the level measured in
     /// real speakers. See [`DEFAULT_AIR`].
     pub air: f64,
+    /// 0..1 mix of the learned, frame-dependent physical speech filter.
+    pub tract_detail: f64,
     /// 0..1 - how much the speaker is laughing while speaking. A little is a smile in the
     /// voice (lips spread, pitch up, breath in it); more, and the laugh breaks into the
     /// stressed vowels, which are drawn out and shake with it ("I ca-ha-han't believe it").
@@ -248,6 +254,7 @@ impl VoiceConfig {
             brightness: 0.0,
             formants: [1.0; 5],
             vowels: [[1.0; 3]; VOWEL_COUNT],
+            articulation: Default::default(),
             pauses: 1.0,
             breaths: 0.25,
             open_quotient: MALE_OPEN_QUOTIENT,
@@ -255,6 +262,7 @@ impl VoiceConfig {
             room: 0.52,
             pitch_coupling: 0.0,
             air: DEFAULT_AIR,
+            tract_detail: 0.0,
             laughter: 0.0,
             creak: 0.5,
             closure: MALE_CLOSURE,
@@ -321,6 +329,7 @@ impl VoiceConfig {
             "room" => &mut self.room,
             "pitchCoupling" => &mut self.pitch_coupling,
             "air" => &mut self.air,
+            "tractDetail" => &mut self.tract_detail,
             "closure" => &mut self.closure,
             "laughter" => &mut self.laughter,
             "creak" => &mut self.creak,
@@ -366,6 +375,7 @@ impl VoiceConfig {
         self.room = clamp_setting(self.room, 0.0, 1.0);
         self.pitch_coupling = clamp_setting(self.pitch_coupling, 0.0, 1.0);
         self.air = clamp_setting(self.air, 0.0, 1.0);
+        self.tract_detail = clamp_setting(self.tract_detail, 0.0, 1.0);
         self.laughter = clamp_setting(self.laughter, 0.0, 1.0);
         self.creak = clamp_setting(self.creak, 0.0, 1.0);
         self.closure = clamp_setting(self.closure, 0.0, 1.0);
@@ -379,6 +389,22 @@ impl VoiceConfig {
                 *f = clamp_setting(*f, 0.6, 1.6);
             }
         }
+    }
+
+    /// Frequency scale relative to the 17.5 cm reference used by the phone tables.
+    pub(crate) fn tract_scale(&self) -> f64 {
+        17.5 / self.tract_length_cm.clamp(12.2, 21.5)
+    }
+
+    /// Both renderers use the same length dependence and individual F1–F3 controls.
+    pub(crate) fn formant_scales(&self) -> [f64; 3] {
+        let scale = self.tract_scale();
+        let first = if self.gender == Gender::Female { 0.88 } else { 0.75 };
+        [
+            (1.0 + (scale - 1.0) * first) * self.formants[0],
+            scale * self.formants[1],
+            (1.0 + (scale - 1.0) * 0.90) * self.formants[2],
+        ]
     }
 
     /// F1, F2 and F3 of a vowel relative to the shared table: the voice's own vowel space
@@ -580,11 +606,11 @@ impl Default for VoiceConfig {
 }
 
 /// Names of the numeric settings, as [`VoiceConfig::number_mut`] takes them.
-pub const NUMBER_SETTINGS: [&str; 26] = [
+pub const NUMBER_SETTINGS: [&str; 27] = [
     "pitchHz", "tractLengthCm", "speed", "warmth", "chestResonance", "breathiness", "nasality", "roughness",
     "crispness", "expressiveness", "vibrato", "volume", "variation", "bass", "presence", "brightness",
     "pauses", "breaths", "openQuotient", "subglottal", "room", "pitchCoupling", "air", "closure",
-    "laughter", "creak",
+    "laughter", "creak", "tractDetail",
 ];
 
 /// A built-in voice: one of the two plain voices with a few settings changed, so that

@@ -18,6 +18,9 @@ pub struct Frame {
     pub t_sec: f64,
     pub clause_idx: i32,
     pub micro_f0: f64,
+    /// Extra fold motion in Hz, before jitter. The planned f0 remains
+    /// independent of tract detail for animation and voice editing.
+    pub source_pitch_offset_hz: f32,
     pub f0: f64,
     pub f1: f64,
     pub f2: f64,
@@ -70,6 +73,63 @@ pub struct Frame {
     pub word: i32,
     /// Estimated loudness before rendering, measured loudness after.
     pub rms: f64,
+}
+
+// Signed sixteenths of a semitone at 40 ms intervals from the two
+// voiced edges, fitted on accepted pairs by tools/fit_intonation.py.
+fn sentence_edges(frames: &mut [Frame], kind: usize, female: bool, amount: f64, register: f64) {
+    let data: &[u8; 108] = std::hint::black_box(include_bytes!("render/intonation.bin"));
+    let voiced = |f: &Frame| f.av > 0.25 && f.clause_idx >= 0;
+    let Some(first) = frames.iter().position(voiced) else {
+        return;
+    };
+    let last = frames.iter().rposition(voiced).unwrap();
+    let len = last - first;
+    // A very short reply has no stable middle to anchor the correction.
+    let strength = amount * ((len as f64 - 40.) / 96.).clamp(0., 1.);
+    if strength == 0. {
+        return;
+    }
+    let base = (kind * 2 + usize::from(female)) * 18;
+    let value = |side: usize, distance: usize| {
+        if distance >= 80 {
+            return 0.;
+        }
+        let at = |i: usize| {
+            if i >= 9 {
+                0.
+            } else {
+                data[base + side * 9 + i] as i8 as f64 / 16.
+            }
+        };
+        let i = distance / 8;
+        let t = (distance % 8) as f64 / 8.;
+        at(i) * (1. - t) + at(i + 1) * t
+    };
+    let onset = match kind {
+        1 => 0.92,
+        2 => 0.65,
+        _ if female => 0.56,
+        _ => 0.45,
+    };
+    // Only soften a deep statement fall. Measure it at the last
+    // clearly voiced frame, before the folds fade into breath. Reserve
+    // a four-semitone descent before smoothing and the learned release.
+    let lift = if kind == 0 {
+        let edge = frames[first..=last].iter().rev().find(|f| f.av > 0.4).unwrap_or(&frames[last]);
+        let drop = 12. * (register / edge.f0.max(50.)).log2();
+        (drop - 4.).clamp(0., if female { 1.25 } else { 1.7 })
+    } else {
+        0.
+    };
+    for (i, f) in frames[first..=last].iter_mut().enumerate() {
+        let u = ((len - i) as f64 / 40.).min(1.);
+        let tail = lift * (1. - u * u).powi(2);
+        let st = onset * value(0, i) + 0.38 * value(1, len - i) + tail;
+        if st != 0. {
+            f.f0 = clamp(f.f0 * 2f64.powf(st * strength / 12.), 55., 520.);
+        }
+    }
 }
 
 struct Accent {
@@ -162,17 +222,95 @@ fn smoothstep(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Replaces the stepwise formant targets with class-specific transitions around every
-/// segment boundary.
+/// Hold the nucleus briefly, then glide toward the offglide. In /oy/
+/// a longer rounded start and full glide keep “joy” distinct from “jaw”.
+pub(crate) fn diphthong_glide(ph: Ph, u: f64) -> f64 {
+    let (hold, reach) = if ph == Ph::OY {
+        (0.4, 1.0)
+    } else {
+        (tune("dip_hold", 0.22), tune("dip_reach", 0.94))
+    };
+    smoothstep((u - hold) / (1.0 - hold)) * reach
+}
+
+// Vowel-side span as a percentage of the class rule. Each pair contains
+// [F1, F2, F3] on entry and exit, respectively. Fitted to paired Qwen
+// readings with tools/fit_coarticulation.py. No audio or decoder at runtime.
+type Timing = [[[u8; 3]; 2]; 5];
+const MALE_TIMING: Timing = [
+    [[127, 169, 147], [109, 122, 107]], // stops
+    [[125, 161, 125], [110, 138, 126]], // fricatives
+    [[136, 136, 137], [116, 117, 97]],  // nasals
+    [[142, 129, 133], [158, 140, 153]], // liquids
+    [[126, 118, 130], [107, 105, 111]], // glides
+];
+const FEMALE_TIMING: Timing = [
+    [[132, 148, 155], [113, 122, 133]],
+    [[140, 158, 127], [110, 130, 144]],
+    [[141, 121, 156], [119, 108, 114]],
+    [[138, 128, 122], [146, 130, 140]],
+    [[113, 113, 148], [98, 101, 106]],
+];
+
+fn vowel_timing(a: Class, b: Class, timing: &Timing, fit: f64) -> [f64; 3] {
+    use Class::*;
+    let (neighbour, side) = match (a, b) {
+        (c, Vowel) => (c, 0),
+        (Vowel, c) => (c, 1),
+        _ => return [1.0; 3],
+    };
+    let group = match neighbour {
+        Closure | Release => 0,
+        Fricative => 1,
+        Nasal => 2,
+        Liquid => 3,
+        Glide => 4,
+        _ => return [1.0; 3],
+    };
+    timing[group][side].map(|p| 1.0 + fit * (f64::from(p) - 100.0) * 0.01)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Transition {
+    span: [f64; 3],
+    target: [f64; 3],
+}
+
+/// Find V-C-V once per consonant token. A stop can occupy one, two or
+/// three segments (closure, burst and aspiration), even between vowels.
+fn across_consonant(segs: &[Seg], vowel: usize) -> Option<usize> {
+    let first = &segs[vowel];
+    let consonant = segs.get(vowel + 1)?;
+    if !first.phone.is_vowel()
+        || consonant.token < 0
+        || consonant.phone.is_vowel()
+        || first.clause_idx < 0
+        || consonant.clause_idx != first.clause_idx
+    {
+        return None;
+    }
+    let mut next = vowel + 2;
+    while segs.get(next)?.token == consonant.token {
+        next += 1;
+    }
+    (segs[next].phone.is_vowel() && segs[next].clause_idx == first.clause_idx).then_some(next)
+}
+
+/// Replaces the stepwise formant targets with class-specific transitions.
 fn shape_transitions(
     frames: &mut [Frame],
     segs: &[Seg],
     bounds: &[(usize, usize)],
-    scale: f64,
-    formant_scale: [f64; 3],
-    undershoot_ms: f64,
-    xword_tr: f64,
+    cfg: &VoiceConfig,
+    crisp_speed: f64,
 ) {
+    let female = cfg.gender == Gender::Female;
+    let timing = if female { &FEMALE_TIMING } else { &MALE_TIMING };
+    let fit = tune("coart_fit", 1.0);
+    let scale = tune("tr_scale", 0.55) / crisp_speed;
+    let formant_scale = cfg.formant_scales();
+    let undershoot_ms = tune("undershoot", 30.0);
+    let xword_tr = tune("xword_tr", if female { 1.0 } else { 0.95 });
     let raw: Vec<[f64; 3]> = frames.iter().map(|f| [f.f1, f.f2, f.f3]).collect();
     let n_seg = bounds.len();
     let loci: Vec<Option<[f64; 3]>> = segs[..n_seg]
@@ -183,8 +321,8 @@ fn shape_transitions(
         })
         .collect();
     let classes: Vec<Class> = segs[..n_seg].iter().map(class_of).collect();
-    let mut left: Vec<Option<(usize, [f64; 3])>> = vec![None; n_seg];
-    let mut right: Vec<Option<(usize, [f64; 3])>> = vec![None; n_seg];
+    let mut left = vec![None; n_seg];
+    let mut right = vec![None; n_seg];
 
     for k in 0..n_seg.saturating_sub(1) {
         let (ms_a, ms_b, w) = transition_rule(classes[k], classes[k + 1]);
@@ -200,17 +338,37 @@ fn shape_transitions(
         // murmur resonances, so the spectrum switches abruptly at the closure, as in speech.
         let ta = loci[k].unwrap_or(raw[bounds[k].1 - 1]);
         let tb = loci[k + 1].unwrap_or(raw[bounds[k + 1].0]);
-        let vb = [
-            ta[0] + (tb[0] - ta[0]) * w,
-            ta[1] + (tb[1] - ta[1]) * w,
-            ta[2] + (tb[2] - ta[2]) * w,
-        ];
-        let to_frames = |ms: f64| ((ms * scale * w_scale / FRAME_MS) + 0.5).floor() as usize;
+        let stretch = vowel_timing(classes[k], classes[k + 1], timing, fit);
+        // A longer gesture should not drag the whole vowel towards the
+        // consonant. Trade depth for width at their common boundary.
+        // Liquids and glides are voiced throughout. Preserve their locus
+        // so the change is gradual on the consonant side too.
+        let neighbour = if classes[k] == Class::Vowel { classes[k + 1] } else { classes[k] };
+        let compensate = if matches!(neighbour, Class::Liquid | Class::Glide) { 0.35 } else { 1.0 };
+        let mut target = [0.0; 3];
+        for j in 0..3 {
+            let pull = compensate * (1.0 - 1.0 / stretch[j]);
+            let weight = if classes[k] == Class::Vowel {
+                w * (1.0 - pull)
+            } else {
+                w + (1.0 - w) * pull
+            };
+            target[j] = ta[j] + (tb[j] - ta[j]) * weight;
+        }
+        let transition = |ms: f64, own: Class| {
+            let width = ms * scale * w_scale / FRAME_MS;
+            let span = if own == Class::Vowel {
+                stretch.map(|s| width * s)
+            } else {
+                [width.round(); 3]
+            };
+            Transition { span, target }
+        };
         if loci[k].is_none() {
-            right[k] = Some((to_frames(ms_a), vb));
+            right[k] = Some(transition(ms_a, classes[k]));
         }
         if loci[k + 1].is_none() {
-            left[k + 1] = Some((to_frames(ms_b), vb));
+            left[k + 1] = Some(transition(ms_b, classes[k + 1]));
         }
     }
 
@@ -218,39 +376,25 @@ fn shape_transitions(
     // the tongue body anticipates V2 at the end of V1 and carries V1 into the start of V2.
     let vv_coart = tune("vv_coart", 0.10);
     if vv_coart > 0.0 {
-        for k in 1..n_seg.saturating_sub(1) {
-            if matches!(classes[k], Class::Pause | Class::Vowel) {
+        for prev_v in 0..n_seg {
+            let Some(next_v) = across_consonant(&segs[..n_seg], prev_v) else {
                 continue;
-            }
-            // Find nearest preceding vowel (skipping a stop's closure/release sub-segments).
-            let mut prev_v = k - 1;
-            if classes[prev_v] == Class::Closure && prev_v > 0 {
-                prev_v -= 1;
-            }
-            let mut next_v = k + 1;
-            if matches!(classes[next_v], Class::Release) && next_v + 1 < n_seg {
-                next_v += 1;
-            }
-            if classes[prev_v] != Class::Vowel || classes[next_v] != Class::Vowel {
-                continue;
-            }
-            if segs[prev_v].clause_idx != segs[next_v].clause_idx || segs[prev_v].clause_idx < 0 {
-                continue;
-            }
+            };
             // Labials allow the tongue body to move most freely; velars constrain it most.
-            let c_w = match segs[k].phone {
+            let c_w = match segs[prev_v + 1].phone {
                 Ph::P | Ph::B | Ph::M | Ph::F | Ph::V => 1.0,
                 Ph::T | Ph::D | Ph::N | Ph::S | Ph::Z | Ph::TH | Ph::DH => 0.7,
                 _ => 0.4,
             } * vv_coart;
-            let v1 = raw[(bounds[prev_v].0 + bounds[prev_v].1) / 2];
-            let v2 = raw[(bounds[next_v].0 + bounds[next_v].1) / 2];
-            if let Some((_, ref mut vb)) = right[prev_v] {
+            // A diphthong leaves from its offglide and enters at its nucleus.
+            let v1 = raw[bounds[prev_v].1 - 1];
+            let v2 = raw[bounds[next_v].0];
+            if let Some(Transition { target: vb, .. }) = &mut right[prev_v] {
                 for j in 0..3 {
                     vb[j] += (v2[j] - vb[j]) * c_w;
                 }
             }
-            if let Some((_, ref mut vb)) = left[next_v] {
+            if let Some(Transition { target: vb, .. }) = &mut left[next_v] {
                 for j in 0..3 {
                     vb[j] += (v1[j] - vb[j]) * c_w;
                 }
@@ -267,13 +411,13 @@ fn shape_transitions(
                 continue;
             }
             let (s, e) = bounds[k];
-            let (Some((_, vl)), Some((_, vr))) = (left[k], right[k]) else {
+            let (Some(l), Some(r)) = (left[k], right[k]) else {
                 continue;
             };
             let pull = (-((e - s) as f64 * FRAME_MS) / undershoot_ms).exp();
             for frame in raw.iter_mut().take(e).skip(s) {
                 for j in 0..3 {
-                    let context = 0.5 * (vl[j] + vr[j]);
+                    let context = 0.5 * (l.target[j] + r.target[j]);
                     frame[j] += (context - frame[j]) * pull;
                 }
             }
@@ -282,32 +426,26 @@ fn shape_transitions(
 
     for k in 0..n_seg {
         let (s, e) = bounds[k];
-        let len = e - s;
-        let mut n_l = left[k].map_or(0, |x| x.0);
-        let mut n_r = right[k].map_or(0, |x| x.0);
-        if n_l + n_r > len && n_l + n_r > 0 {
-            // Short segment: both transitions shrink and the target is only touched (undershoot).
-            let total = (n_l + n_r) as f64;
-            n_l = ((n_l as f64 / total) * len as f64).round() as usize;
-            n_r = len - n_l;
+        let len = (e - s) as f64;
+        let mut l = left[k].unwrap_or_default();
+        let mut r = right[k].unwrap_or_default();
+        // Fit each pair of gestures into the segment without rounding either
+        // side to a whole frame. Even a very short vowel keeps its nucleus.
+        for j in 0..3 {
+            let total = l.span[j] + r.span[j];
+            if total > len {
+                l.span[j] *= len / total;
+                r.span[j] *= len / total;
+            }
         }
         for i in s..e {
             let mut v = raw[i];
-            if let Some((_, vb)) = left[k] {
-                if i - s < n_l {
-                    let t = smoothstep(((i - s) as f64 + 0.5) / n_l as f64);
-                    for j in 0..3 {
-                        v[j] = vb[j] + (raw[i][j] - vb[j]) * t;
-                    }
-                }
-            }
-            if let Some((_, vb)) = right[k] {
-                let start = e - n_r;
-                if i >= start && n_r > 0 {
-                    let t = smoothstep(((i - start) as f64 + 0.5) / n_r as f64);
-                    for j in 0..3 {
-                        v[j] += (vb[j] - v[j]) * t;
-                    }
+            let x = (i - s) as f64 + 0.5;
+            for j in 0..3 {
+                if x < l.span[j] {
+                    v[j] += (l.target[j] - v[j]) * smoothstep(1.0 - x / l.span[j]);
+                } else if len - x < r.span[j] {
+                    v[j] += (r.target[j] - v[j]) * smoothstep(1.0 - (len - x) / r.span[j]);
                 }
             }
             frames[i].f1 = v[0];
@@ -316,10 +454,15 @@ fn shape_transitions(
         }
     }
 
-    // Round the corners (zero-phase, ~6 ms).
+    // Round the corners within each spoken phrase (zero-phase, ~6 ms).
+    // A silent gap can already carry the following phrase's formants.
+    let connected = |a: &Frame, b: &Frame| a.clause_idx >= 0 && a.clause_idx == b.clause_idx;
     let a = 0.55;
     let n = frames.len();
     for i in 1..n {
+        if !connected(&frames[i - 1], &frames[i]) {
+            continue;
+        }
         let (p1, p2, p3) = (frames[i - 1].f1, frames[i - 1].f2, frames[i - 1].f3);
         let c = &mut frames[i];
         c.f1 = p1 + (c.f1 - p1) * a;
@@ -327,11 +470,37 @@ fn shape_transitions(
         c.f3 = p3 + (c.f3 - p3) * a;
     }
     for i in (0..n.saturating_sub(1)).rev() {
+        if !connected(&frames[i], &frames[i + 1]) {
+            continue;
+        }
         let (n1, n2, n3) = (frames[i + 1].f1, frames[i + 1].f2, frames[i + 1].f3);
         let c = &mut frames[i];
         c.f1 = n1 + (c.f1 - n1) * a;
         c.f2 = n2 + (c.f2 - n2) * a;
         c.f3 = n3 + (c.f3 - n3) * a;
+    }
+
+    // Hold the outgoing tract while voicing decays. Move to the next
+    // sound in the silent middle of the gap, leaving inhalations intact.
+    for (k, &(s, e)) in bounds.iter().enumerate() {
+        if classes[k] != Class::Pause
+            || segs[k].s.ah > 0.0
+            || s == 0
+            || e == n
+            || frames[s - 1].phone == Ph::SIL
+            || frames[e].phone == Ph::SIL
+        {
+            continue;
+        }
+        let a = &frames[s - 1];
+        let b = &frames[e];
+        let (from, to) = ([a.f1, a.f2, a.f3], [b.f1, b.f2, b.f3]);
+        for (i, f) in frames[s..e].iter_mut().enumerate() {
+            let t = smoothstep(2.0 * (i as f64 + 0.5) / (e - s) as f64 - 0.5);
+            f.f1 = from[0] + t * (to[0] - from[0]);
+            f.f2 = from[1] + t * (to[1] - from[1]);
+            f.f3 = from[2] + t * (to[2] - from[2]);
+        }
     }
 }
 
@@ -350,11 +519,8 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     let tail_creak = (tune("tail_creak", 0.22) * creak_amount / 0.5).min(1.0);
     let creak_from = tune("creak_from", 0.6) - 0.3 * ((creak_amount - 0.5) / 0.5).max(0.0);
     let base_f0 = cfg.pitch_hz;
-    let tract_cm = clamp(cfg.tract_length_cm, 12.2, 21.5);
-    let formant_scale = 17.5 / tract_cm;
-    let f1_scale = (1.0 + (formant_scale - 1.0) * if female { 0.88 } else { 0.75 }) * cfg.formants[0];
-    let f2_scale = formant_scale * cfg.formants[1];
-    let f3_scale = (1.0 + (formant_scale - 1.0) * 0.90) * cfg.formants[2];
+    let formant_scale = cfg.tract_scale();
+    let [f1_scale, f2_scale, f3_scale] = cfg.formant_scales();
 
     let breathiness = clamp(cfg.breathiness, 0.0, 0.85);
     // A breathy voice: the folds part along their length and never quite close, so the pulse
@@ -376,8 +542,6 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     let b1_wall = if female { 0.0 } else { tune("b1_wall_m", 14.0) };
 
     let acc_peak = tune("acc_peak", 0.30);
-    let dip_hold = tune("dip_hold", 0.22);
-    let dip_reach = tune("dip_reach", 0.94);
     let fric_edge = tune("fric_edge", 0.22);
     let fric_pow = tune("fric_pow", 0.75);
     let fric_peak = tune("fric_peak", 1.18);
@@ -414,11 +578,14 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
             }
             cs.end_sec = seg_cursor + seg_dur_sec;
             if seg.accent_boost.abs() > 0.004 {
-                // The pitch peak sits early in the vowel, so the voice falls through the rest
-                // of the syllable as it does in real accents.
+                // Let a strong accent build a little longer before it
+                // falls. Keep weak syllables and question dips in place.
                 let peak_at = if seg.glide.is_some() { acc_peak * 0.8 } else { acc_peak };
+                let delay = if seg.stress == 1 && !whisper {
+                    0.075 * (seg.accent_boost / 0.35).clamp(0.0, 1.0)
+                } else { 0.0 };
                 cs.accents.push(Accent {
-                    t_peak: seg_cursor + seg_dur_sec * peak_at,
+                    t_peak: seg_cursor + seg_dur_sec * (peak_at + delay),
                     amp: seg.accent_boost,
                     sigma: (seg_dur_sec * 0.72).clamp(0.068, 0.105),
                 });
@@ -431,13 +598,8 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
             } else {
                 0.5
             };
-            // Diphthongs: hold the nucleus briefly, then glide toward (not quite onto) the offglide.
-            // /oy/ keeps its rounded start for 40% of the vowel and then glides all the way
-            // to the front, as both readers do; with the shared shape it began to move at
-            // once and stopped short, and was heard as "or" or "ah" ("joy" as "jaw").
-            let (hold, reach) = if seg.phone == Ph::OY { (0.4, 1.0) } else { (dip_hold, dip_reach) };
             let g = match seg.glide {
-                Some(_) => smoothstep((u - hold) / (1.0 - hold)) * reach,
+                Some(_) => diphthong_glide(seg.phone, u),
                 None => 0.0,
             };
             let mix = |a: f64, pick: fn(&tables::Spec) -> f64| match &seg.glide {
@@ -570,6 +732,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                 t_sec: seg_cursor,
                 clause_idx: c_idx,
                 micro_f0: micro_decay + seg.intrinsic_f0,
+                source_pitch_offset_hz: 0.,
                 f0: base_f0,
                 f1,
                 f2,
@@ -948,16 +1111,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     let sm_av_off = tune("sm_av_off", 0.52);
     let abduct_lax = tune("abduct_lax", 0.45);
 
-    let xword_tr = tune("xword_tr", if female { 1.0 } else { 0.95 });
-    shape_transitions(
-        &mut frames,
-        &timeline.segments,
-        &bounds,
-        tune("tr_scale", 0.55) / crisp_speed,
-        [f1_scale, f2_scale, f3_scale],
-        tune("undershoot", 30.0),
-        xword_tr,
-    );
+    shape_transitions(&mut frames, &timeline.segments, &bounds, cfg, crisp_speed);
 
     for i in 1..n {
         let (head, tail) = frames.split_at_mut(i);
@@ -1038,6 +1192,38 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
         c.lip_s += (nx.lip_s - c.lip_s) * a_mouth;
         c.lip_c += (nx.lip_c - c.lip_c) * a_mouth;
         c.velum += (nx.velum - c.velum) * a_mouth;
+    }
+
+    crate::render::conversation::shape(&mut frames, &timeline.word_contours);
+
+    // Learn only the edges of a sentence. Keep the interior accents,
+    // register, and phoneme timing of the authored performance.
+    // Tract detail changes timbre without moving the pitch contour.
+    if !whisper && expressiveness > 0. {
+        let amount = expressiveness.min(1.);
+        let mut start = 0;
+        while start < n {
+            let ci = frames[start].clause_idx as usize;
+            let Some(&(_, last)) = sent_of.get(ci) else {
+                start += 1;
+                continue;
+            };
+            let mut end = start + 1;
+            while end < n && (frames[end].clause_idx < 0 || frames[end].clause_idx as usize <= last)
+            {
+                end += 1;
+            }
+            let meta = &clause_spans[last].meta;
+            let kind = if meta.is_exclaim {
+                2
+            } else if meta.is_question || meta.is_yes_no_question {
+                1
+            } else {
+                0
+            };
+            sentence_edges(&mut frames[start..end], kind, female, amount, base_f0);
+            start = end;
+        }
     }
 
     // Light smoothing so microprosody blends into the phrase contour.
@@ -1294,4 +1480,94 @@ fn laugh_while_speaking(mut frames: Vec<Frame>, sentence_end: &[bool], cfg: &Voi
         f.t_sec = k as f64 * FRAME_SEC;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{timeline::build_timeline, TTS};
+
+    #[test]
+    fn sentence_fit_stays_at_the_voiced_edges() {
+        let seed = TTS::new(VoiceConfig::male()).speak("Hello.").frames;
+        let mut f = seed[0].clone();
+        f.clause_idx = 0;
+        f.av = 0.9;
+        f.f0 = 150.;
+        let mut base = vec![f; 230];
+        base[0].av = 0.;
+        base[229].av = 0.;
+        let mut question = base.clone();
+        sentence_edges(&mut question, 1, false, 1., 150.);
+        assert!(question[41].f0 > base[41].f0);
+        for i in [0, 88, 115, 142, 229] {
+            assert_eq!(question[i].f0, base[i].f0);
+        }
+        for (a, b) in question.iter().zip(&base) {
+            assert!((12. * (a.f0 / b.f0).log2()).abs() < 3.);
+            assert_eq!((a.av, a.t_sec, a.phone), (b.av, b.t_sec, b.phone));
+        }
+        sentence_edges(&mut base, 2, false, 0., 150.);
+        sentence_edges(&mut base[..29], 0, true, 1., 150.);
+        let mut shallow = base.clone();
+        let mut deep = base.clone();
+        sentence_edges(&mut shallow, 0, false, 1., 150.);
+        sentence_edges(&mut deep, 0, false, 1., 220.);
+        assert_eq!(deep[175].f0, shallow[175].f0);
+        assert!(deep[224].f0 > shallow[224].f0);
+        assert_eq!(deep[229].f0, shallow[229].f0);
+        assert!(base.iter().all(|f| f.f0 == 150.));
+    }
+
+    #[test]
+    fn stop_segments_count_as_one_intervening_sound() {
+        let cfg = VoiceConfig::male();
+        let plan = TTS::new(cfg.clone()).plan("a top");
+        let segs = build_timeline(&plan, &cfg).segments;
+        let start = segs.iter().position(|s| s.phone.is_vowel()).unwrap();
+        let vcv = &segs[start..=start + 4];
+        assert!(vcv[1..4].iter().all(|s| s.phone == Ph::T));
+        assert_eq!(across_consonant(vcv, 0), Some(4));
+        assert_eq!(across_consonant(vcv, 1), None);
+
+        let mut shorter = vcv.to_vec();
+        shorter.remove(3); // no aspiration
+        assert_eq!(across_consonant(&shorter, 0), Some(3));
+        shorter[2].token += 1; // two distinct consonants
+        assert_eq!(across_consonant(&shorter, 0), None);
+        shorter.remove(2);
+        assert_eq!(across_consonant(&shorter, 0), Some(2));
+        shorter[2].clause_idx += 1;
+        assert_eq!(across_consonant(&shorter, 0), None);
+    }
+
+    #[test]
+    fn pause_isolates_the_previous_vowel_and_its_release() {
+        for mut cfg in [VoiceConfig::male(), VoiceConfig::female()] {
+            cfg.variation = 0.0;
+            let synth = TTS::new(cfg);
+            let ending = |text| {
+                let speech = synth.speak(text);
+                let i = speech.frames.iter().rposition(|f| f.phone == Ph::AY).unwrap();
+                let last = &speech.frames[i];
+                let next = &speech.frames[i + 1];
+                assert_eq!(next.phone, Ph::SIL);
+                assert_eq!([last.f1, last.f2, last.f3], [next.f1, next.f2, next.f3]);
+                [last.f1, last.f2, last.f3]
+            };
+            assert_eq!(ending("I, who."), ending("I, you."));
+        }
+    }
+
+    #[test]
+    fn formant_timing_is_directional_and_vowel_specific() {
+        use Class::*;
+        for table in [&MALE_TIMING, &FEMALE_TIMING] {
+            let onset = vowel_timing(Release, Vowel, table, 1.0);
+            assert!(onset[1] > onset[0]);
+            assert_ne!(onset, vowel_timing(Vowel, Closure, table, 1.0));
+            assert_eq!(vowel_timing(Closure, Release, table, 1.0), [1.0; 3]);
+            assert_eq!(vowel_timing(Nasal, Vowel, table, 0.0), [1.0; 3]);
+        }
+    }
 }

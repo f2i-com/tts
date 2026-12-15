@@ -562,6 +562,7 @@ function bindTTS(w) {
     /**
      * Loads an optional client-CPU voice overlay binary (`Uint8Array` / `ArrayBuffer`):
      * - `.ttsn` (`neural.ttsn`): both neural voices on CPU, optionally with the vocal SFX bank.
+     * - `tract.ttso` loads a shared spectral filter for both physical speech voices.
      * - `.ttso` (`male.ttso` / `female.ttso`, ~185 KB): lightweight Bark spectral polish pass on top of DSP.
      * Returns `"male"`, `"female"`, or `"any"`.
      */
@@ -576,13 +577,13 @@ function bindTTS(w) {
       return res === 0 ? "male" : res === 1 ? "female" : "any";
     }
 
-    /** Unloads any loaded voice overlay (`.ttsn` or `.ttso`), returning to pure physical vocal-tract synthesis. */
+    /** Unloads any loaded voice overlay (`.ttsn` or `.ttso`), keeping the current tract settings. */
     clearOverlay() {
       const h = this.#checkHandle();
       if (w.tts_clear_overlay(h) < 0) throw new Error(readJsonText());
     }
 
-    /** Sets `.ttso` Bark polish overlay blend strength (`0..1`), or `null`/`undefined` for the model's default. */
+    /** Sets the `.ttso` overlay blend strength (`0..1`), or `null`/`undefined` for the model's default. */
     setOverlayStrength(strength) {
       const h = this.#checkHandle();
       const v = strength === null || strength === undefined ? -1 : Number(strength);

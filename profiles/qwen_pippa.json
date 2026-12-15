@@ -1,0 +1,23 @@
+{
+  "gender": "female",
+  "pitchHz": 229,
+  "tractLengthCm": 13.72,
+  "speed": 1.01,
+  "expressiveness": 1.68,
+  "pauses": 0.95,
+  "warmth": 0.59,
+  "breathiness": 0.2,
+  "crispness": 1.09,
+  "chestResonance": 0.4,
+  "openQuotient": 0.71,
+  "closure": 0.29,
+  "pitchCoupling": 0.6,
+  "creak": 0.25,
+  "nasality": 0.035,
+  "tractDetail": 0.33,
+  "air": 0.15,
+  "room": 0.34,
+  "formants": [0.985,1.005,0.995,1,1],
+  "tone": [-0.6,-0.4,-0.1,0.2,-0.6,-1.5,-0.8,0.9,1,0.9],
+  "articulation": {"IY":[1,12,2,33],"AE":[3,47,-1,-20],"UW":[2,32,3,37],"AX":[-1,40,3,27],"EY":[-2,17,-1,-16],"AY":[3,28,-1,-17],"OW":[2,19,1,-25],"stress":[2,-36,-4,-69],"nuclear":[3,24,1,10],"final":[2,11,1,56]}
+}

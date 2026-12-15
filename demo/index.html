@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>TTS: a voice computed from the vocal tract</title>
+<title>Voice Studio · TTS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1821'/%3E%3Cpath d='M3 21c3 0 4-11 8-11s3 11 6 11 4-11 8-11 3 11 6 11' fill='none' stroke='%23f0668a' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="./styles.css">
 </head>
@@ -16,9 +16,10 @@
         <svg class="mark" viewBox="0 0 44 20" aria-hidden="true"><path d="M1 17c4 0 5-14 10-14s4 14 8 14 5-14 10-14 4 14 8 14 3-5 6-5" /></svg>
         TTS
       </h1>
-      <p class="tagline"><span>Speech and singing with a physical vocal tract and optional neural voices.</span> <span>Runs locally on your CPU.</span></p>
+      <span class="studio-title">Voice Studio</span>
     </div>
     <div class="topbar-right">
+      <span class="local-indicator">Local CPU</span>
       <span class="perf" id="perfBadge" title="Output format and how fast the last utterance rendered">24 kHz mono</span>
       <button id="themeBtn" class="quiet" type="button" title="Switch between automatic, light and dark">Theme: auto</button>
     </div>
@@ -43,6 +44,7 @@
         <!-- Tag palette (Dialogue mode) -->
         <div id="scriptToolbar" class="director-bar" hidden>
           <span class="dir-label">Voice</span>
+          <span id="characterTags"></span>
           <button type="button" class="tag-pill" data-tag="[female] ">female</button>
           <button type="button" class="tag-pill" data-tag="[male] ">male</button>
           <button type="button" class="tag-pill" data-tag="[bright, cheerful] ">bright</button>
@@ -74,7 +76,7 @@
 
         <!-- Speech and Dialogue text -->
         <div id="textComposerWrap">
-          <textarea id="text" spellcheck="false" aria-label="Text to speak">Hello! This voice is computed entirely in your browser from a physical model of the human vocal tract. Please pass a little water and butter — it can read numbers like 2026 or $5.99, ask rising questions, and switch between male and female speakers. Isn't that interesting?</textarea>
+          <textarea id="text" spellcheck="false" aria-label="Text to speak">I thought the rain would last all afternoon. Then the sky turned blue, and we could see the sea again.</textarea>
         </div>
 
         <!-- Singing composer -->
@@ -158,14 +160,6 @@
             <button id="download" disabled title="Save as a 24 kHz 16-bit mono WAV file">Download WAV</button>
           </div>
           <div class="transport-checks">
-            <label class="num-field" title="Choose physical vocal-tract DSP, 185 KB Bark polish, or both neural voices with sound effects on CPU">
-              <span>Overlay</span>
-              <select id="overlaySelect" aria-label="Voice overlay mode">
-                <option value="none">Vocal tract (DSP)</option>
-                <option value="bark">Bark polish (185 KB)</option>
-                <option value="neural">Neural voice + SFX (9.5 MiB CPU)</option>
-              </select>
-            </label>
             <label class="check" title="Repeat until stopped"><input type="checkbox" id="loopCheck"><span>Loop</span></label>
           </div>
         </div>
@@ -241,17 +235,35 @@
         <div class="section-head">
           <h2>Voice</h2>
           <div class="head-actions">
-            <div class="seg seg-sm" role="group" aria-label="Base voice">
-              <button type="button" id="male" aria-pressed="true">Male</button>
-              <button type="button" id="female" aria-pressed="false">Female</button>
-            </div>
-            <button type="button" id="resetVoiceBtn" class="sm quiet" title="Put every control back to this voice's own values">Reset</button>
+            <span id="voiceName" class="field-note"></span>
+            <button type="button" id="resetVoiceBtn" class="sm quiet" title="Restore the selected voice and default model strength">Reset voice</button>
           </div>
         </div>
-
-        <!-- Kept in sync for anything that wants a plain select -->
         <select id="preset" class="sr-only" aria-label="Preset" tabindex="-1"></select>
-
+        <div class="voice-cards profiles-grid" id="tractCards" aria-label="Qwen3-TTS trained voices"></div>
+        <div class="model-row">
+          <label for="overlaySelect">Speech model</label>
+          <select id="overlaySelect" aria-label="Voice overlay mode">
+                <option value="none">No overlay</option>
+                <option value="tract" selected>Tract + trained overlay</option>
+                <option value="bark">Bark polish (185 KB)</option>
+                <option value="neural">Neural (4.7 MiB)</option>
+              </select>
+        </div>
+        <div id="strengthWrap">
+          <label class="slider">
+            <span class="s-name">Model strength</span><output id="strengthValue" for="modelStrength">38%</output>
+            <span class="s-track" style="--def: .38"><input class="rng" type="range" id="modelStrength" min="0" max="100" value="38" aria-label="Model strength" title="Double-click to return to 38%"></span>
+          </label>
+          <button class="sm" id="bypassBtn" type="button" aria-pressed="false" title="Temporarily hear the same voice without the speech overlay">Bypass</button>
+        </div>
+        <p class="source-note" id="profileStatus" role="status">Loading trained voices…</p>
+        <details class="library">
+          <summary>More voices &amp; presets</summary>
+          <div class="seg seg-sm" role="group" aria-label="Base voice">
+            <button type="button" id="male" aria-pressed="true">Male</button>
+            <button type="button" id="female" aria-pressed="false">Female</button>
+          </div>
         <div id="pinnedVoicesWrap" hidden>
           <div class="voice-group-label">Pinned <span class="field-note">use as <code>[voice_1]</code> in dialogue and chorus</span></div>
           <div class="voice-cards" id="pinnedCards"></div>
@@ -260,6 +272,7 @@
         <div class="voice-group-label">Built in</div>
         <div class="voice-cards" id="builtinCards"></div>
 
+
         <div class="voice-group-label">Fitted to real speakers <span class="field-note">settings only, no audio</span></div>
         <div class="voice-cards profiles-grid" id="profileCards"></div>
 
@@ -267,18 +280,18 @@
           <button type="button" id="randomVoiceBtn" title="Invent a new voice (hold Shift to keep the current gender)">Random voice</button>
           <button type="button" id="pinVoiceBtn" title="Keep this voice as [voice_N] for dialogue and singing">Pin this voice</button>
         </div>
-
-        <div class="source-strip">
-          <span class="source-label">Glottal source</span>
-          <div class="seg seg-sm" role="group" aria-label="Glottal source model">
-            <button type="button" id="srcEquationBtn" class="active" title="Each puff of air read from the Liljencrants-Fant equation (fastest)">Equation pulse</button>
-            <button type="button" id="srcFoldsBtn" title="Two masses per fold, blown apart by lung pressure (slower)">Simulated folds</button>
+        </details>
+        <details class="library" id="voiceFiles">
+          <summary>Save or load a voice</summary>
+          <p class="source-note">Save a setup to include the selected model, strength and bypass. Voice JSON saves the physical settings for use with the API.</p>
+          <div class="form-row">
+            <button type="button" id="saveSetup" class="sm solid">Save setup</button>
+            <button type="button" id="loadProfile" class="sm">Load JSON…</button>
+            <button type="button" id="saveProfile" class="sm">Voice JSON</button>
+            <button type="button" id="copyProfileBtn" class="sm">Copy voice</button>
+            <input type="file" id="profileFile" accept=".json,application/json" hidden>
           </div>
-          <input type="checkbox" id="folds" hidden>
-          <button type="button" id="compareBtn" class="sm" disabled title="Hear the composer's text with the equation pulse, then with the simulated folds">Compare the two</button>
-          <label class="check" title="Breath only, no vibration of the folds"><input type="checkbox" id="whisper"><span>Whisper</span></label>
-        </div>
-        <p class="source-note" id="profileStatus">The equation pulse reads each puff of air from a formula. Simulated folds integrate a two-mass model of the larynx, a few times slower.</p>
+        </details>
       </section>
 
       <section class="section settings" aria-label="Voice controls">
@@ -286,11 +299,13 @@
           <h2>Controls</h2>
           <label class="check" title="Speak again shortly after any control changes"><input type="checkbox" id="autoSpeakCheck"><span>Hear each change</span></label>
         </div>
+        <p id="neuralControls" class="pane-note" hidden>Shape neural speech with tract length, F1–F5 under Tract, or the chart under Sounds. Pitch shifts relative to the preset. Fold settings apply to physical synthesis only.</p>
         <div class="tabs" role="tablist">
           <button type="button" class="tab-btn active" data-tab="tabEssentials" role="tab" aria-selected="true">Essentials</button>
-          <button type="button" class="tab-btn" data-tab="tabPhysics" role="tab">Larynx</button>
-          <button type="button" class="tab-btn" data-tab="tabToneVowels" role="tab">Tone &amp; vowels</button>
-          <button type="button" class="tab-btn" data-tab="tabDict" role="tab">Dictionary</button>
+          <button type="button" class="tab-btn" data-tab="tabPhysics" role="tab" title="Formants, vocal folds and airway">Tract</button>
+          <button type="button" class="tab-btn" data-tab="tabToneVowels" role="tab">Tone</button>
+          <button type="button" class="tab-btn" data-tab="tabSounds" role="tab">Sounds</button>
+          <button type="button" class="tab-btn" data-tab="tabDict" role="tab">Words</button>
           <button type="button" class="tab-btn" data-tab="tabApi" role="tab">API</button>
         </div>
 
@@ -300,10 +315,24 @@
           <p class="hint-line">Double-click a slider to put it back. The tick under each track marks this voice's own value.</p>
         </div>
 
-        <!-- Larynx and formants -->
+        <!-- Formants and larynx -->
         <div class="tab-pane" id="tabPhysics">
+        <div class="source-strip">
+          <span class="source-label">Glottal source</span>
+          <div class="seg seg-sm" role="group" aria-label="Glottal source model">
+            <button type="button" id="srcEquationBtn" class="active" title="A neural model shapes the Liljencrants-Fant pulse when tract detail and expressiveness are on">Equation pulse</button>
+            <button type="button" id="srcFoldsBtn" title="Two masses per fold, blown apart by lung pressure (slower)">Simulated folds</button>
+          </div>
+          <input type="checkbox" id="folds" hidden>
+          <button type="button" id="compareBtn" class="sm" disabled title="Hear the composer's text with the equation pulse, then with the simulated folds">Compare the two</button>
+          <label class="check" title="Breath only, no vibration of the folds"><input type="checkbox" id="whisper"><span>Whisper</span></label>
+        </div>
+          <p class="hint-line">The neural model shapes the equation pulse when tract detail and expressiveness are above zero. Both sources use the same vocal tract. Bypass turns off the speech overlay only.</p>
+          <div class="sub-head sub-head-gap"><h3>Formants</h3></div>
+          <div class="slider-grid" id="slidersFormants"></div>
+          <p class="hint-line">Each slider moves one resonance across all vowels. To move them together, change tract length under Essentials.</p>
+          <div class="sub-head sub-head-gap"><h3>Larynx and airway</h3></div>
           <div class="slider-grid" id="slidersPhysics"></div>
-          <p class="hint-line">How the folds close and how long they stay open, the airway below them, and the resonances F1 to F5 of the whole tract.</p>
         </div>
 
         <!-- Tone curve and vowel space -->
@@ -315,6 +344,23 @@
           <div class="slider-grid" id="slidersToneMacro"></div>
           <div class="eq-bars" id="eqBars"></div>
 
+        </div>
+
+        <div class="tab-pane" id="tabSounds">
+          <div class="sound-target">
+            <label for="soundSelect">Edit sound</label>
+            <select id="soundSelect"></select>
+            <button class="sm" id="soundReset" type="button">Reset sound</button>
+          </div>
+          <div class="slider-grid" id="slidersArticulation"></div>
+          <p class="hint-line" id="articulationHint"></p>
+          <div id="vowelEditor">
+            <div class="sub-head sub-head-gap">
+              <h3>Vowel resonances</h3>
+              <button type="button" id="hearVowel" class="sm">Hear word</button>
+            </div>
+            <div class="slider-grid" id="slidersVowels"></div>
+          </div>
           <div class="sub-head sub-head-gap">
             <h3>Vowel space</h3>
             <button type="button" id="resetVowelsBtn" class="sm quiet">Reset vowels</button>
@@ -322,7 +368,7 @@
           <div class="plate vowel-plate">
             <canvas id="vowelCanvas" width="460" height="240"></canvas>
           </div>
-          <p class="hint-line" id="vowelReadout">Drag a vowel to move it; let go to hear it.</p>
+          <p class="hint-line" id="vowelReadout">Drag a vowel vertically for F1 or horizontally for F2. Let go to hear it.</p>
         </div>
 
         <!-- Pronunciation, dictionary, voice file -->
@@ -359,16 +405,6 @@
             </div>
           </div>
 
-          <div class="subcard">
-            <h3>Voice file</h3>
-            <p>A voice is only its settings. Save it as JSON, share it, or load one fitted to a speaker with <code>tools/fit_voice.py</code>.</p>
-            <div class="form-row">
-              <button type="button" id="saveProfile" class="sm">Save JSON</button>
-              <button type="button" id="loadProfile" class="sm">Load JSON…</button>
-              <button type="button" id="copyProfileBtn" class="sm">Copy JSON</button>
-              <input type="file" id="profileFile" accept=".json,application/json" hidden>
-            </div>
-          </div>
         </div>
 
         <!-- Using it from code -->
@@ -377,7 +413,7 @@
             <h3>Use it from code</h3>
             <button type="button" id="copyApiSnippetBtn" class="sm solid">Copy snippet</button>
           </div>
-          <p class="pane-note"><code>tts.wasm</code> has no imports and carries its own JavaScript wrapper, so one file is the whole engine. The snippet follows what is in the composer.</p>
+          <p class="pane-note">Use the snippet in a page alongside <code>tts.js</code>, <code>tts.wasm</code> and the <code>overlays</code> folder from the site build. It follows your current voice settings and text.</p>
           <pre class="code-box" id="apiSnippetBox"></pre>
 
           <div class="sub-head sub-head-gap">
@@ -408,6 +444,17 @@
   </footer>
 </div>
 
-<script type="module" src="./app.js"></script>
+<script>
+  const app = document.createElement("script");
+  if (location.protocol === "file:") {
+    app.src = "../pkg/studio.js";
+    app.onerror = () => document.getElementById("status").textContent =
+      "Run npm run build:tract in the project folder to create the offline studio.";
+  } else {
+    app.type = "module";
+    app.src = "./app.js";
+  }
+  document.body.append(app);
+</script>
 </body>
 </html>

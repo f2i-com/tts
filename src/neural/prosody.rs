@@ -13,12 +13,14 @@ const EXCLAMATION: usize = 45;
 
 /// Keep the model's learned distribution of short breaks, gently limiting
 /// long ones. Units are Mel hops (10.67 ms), before speech rate scaling.
-pub(super) fn pause_hops(predicted: f32, punc: char, pauses: f32) -> f32 {
+pub(super) fn pause_hops(predicted: f32, punc: char, comma_scale: f32) -> f32 {
     // The network frequently predicts a full stop's worth of silence at
     // commas. Compress long predictions gradually so adjacent breaks can
     // still differ even near the upper limit.
     if punc == ',' {
-        return predicted * 20.0 / (20.0 + predicted) * pauses;
+        // A substantial clause can lengthen a short break. Keep the same
+        // ceiling as other commas, before user pause and speed controls.
+        return (comma_scale * (predicted * 20.0 / (20.0 + predicted))).min(20.0);
     }
     let limit = match punc {
         MINOR_BREAK => 4.0,
@@ -29,7 +31,7 @@ pub(super) fn pause_hops(predicted: f32, punc: char, pauses: f32) -> f32 {
         ';' => 5.0,
         _ => 0.0,
     };
-    (extra + limit * (predicted / limit).tanh()) * pauses
+    extra + limit * (predicted / limit).tanh()
 }
 
 /// A brief confirmation ("isn't it?", "right?") is spoken in the same
@@ -43,12 +45,63 @@ pub(super) fn before_tag(tokens: &[TokMeta], comma: usize) -> bool {
         && rest.iter().filter(|t| t.feats[4] == 1).count() <= 2
 }
 
+/// In the paired readings a comma between longer groups of words has a
+/// more distinct break than a list item, opening interjection or short tag.
+pub(super) fn comma_scale(tokens: &[TokMeta], comma: usize, female: bool) -> f32 {
+    if before_tag(tokens, comma) {
+        return 0.68;
+    }
+    let words = |part: &[TokMeta]| part.iter().filter(|t| t.feats[4] == 1).count();
+    if tokens.iter().filter(|t| t.punc == ',').count() != 1
+        || words(&tokens[..comma]) < 2
+        || words(&tokens[comma + 1..]) < 3
+    {
+        return 1.0;
+    }
+    if female {
+        1.65
+    } else {
+        1.45
+    }
+}
+
 pub(super) fn falling(boundary: usize) -> bool {
     matches!(boundary, STATEMENT | WH_QUESTION | EXCLAMATION)
 }
 
+/// Relative duration per phone, before rounding to whole decoder hops.
+/// The paired readings show small timing differences at phrase edges even
+/// after normalising each sentence for pace. Leave short replies alone.
+pub(super) fn rhythm(tokens: &[TokMeta], female: bool) -> Vec<f32> {
+    let mut accents: Vec<_> = tokens.iter().map(|t| t.duration_accent(female)).collect();
+    let mut start = 1; // skip BOS
+    for (end, boundary) in tokens.iter().enumerate().skip(1) {
+        if boundary.ph != Ph::SIL {
+            continue;
+        }
+        let phrase = start..end;
+        start = end + 1;
+        let mut vowels = phrase.clone().rev().filter(|&i| tokens[i].ph.is_vowel());
+        let (Some(last), Some(prev)) = (vowels.next(), vowels.next()) else {
+            continue;
+        };
+        if vowels.take(2).count() < 2 {
+            continue;
+        }
+        if boundary.punc == ',' && !tokens[last].focus && !before_tag(tokens, end) {
+            accents[last] += 0.05;
+        }
+        // Avoid drawing out two consecutive beats approaching a pause.
+        if female && tokens[prev].accented() {
+            accents[prev] = 0.0;
+        }
+    }
+    accents
+}
+
 /// The female model often gives several successive words almost the same
 /// note. Expand small movements around the phrase's own voiced center.
+/// Return the strength so the ending can also spare wide glides and silence.
 /// The final channel is the probability of voicing, never a pitch value.
 fn female_contour(
     tokens: &[TokMeta],
@@ -56,7 +109,7 @@ fn female_contour(
     pitch: &mut [f32],
     channels: usize,
     boundary: usize,
-) {
+) -> f32 {
     let (mut weight, mut sum, mut squares) = (0.0, 0.0, 0.0);
     for (&duration, phone) in durations.iter().zip(pitch.chunks_exact(channels)) {
         let w = duration as f32 * phone[channels - 1].clamp(0.0, 1.0);
@@ -67,7 +120,7 @@ fn female_contour(
         }
     }
     if weight < 1.0 {
-        return;
+        return 0.0;
     }
     let center = sum / weight;
     let spread = (squares / weight - center * center).max(0.0).sqrt();
@@ -124,10 +177,81 @@ fn female_contour(
         }
         left = right;
     }
+    strength
 }
 
-/// Shape each phrase in speaker-normalized log pitch, before the user's
-/// pitch controls. Ease out of low falls on unfinished phrases.
+// Durations are in Mel hops at the original speaking rate. A rise pulls
+// low notes toward a target. The two falling contours keep the model's
+// final accent or soften a drop that goes unusually far.
+enum Ending {
+    HoldAccent(f32),
+    SoftenFall,
+    Rise {
+        target: f32,
+        strength: f32,
+        limit: f32,
+    },
+}
+
+impl Ending {
+    fn adjustment(&self, pitch: f32, distance: f32, window: f32) -> f32 {
+        let ease = |width: f32| {
+            let u = (1.0 - distance / width).max(0.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let weight = ease(window);
+        match *self {
+            // In the female reference readings the pitch stays up until
+            // the last syllable. Fade the lift over the last 30% of the
+            // window, shortening the gesture for brief replies.
+            Self::HoldAccent(strength) => {
+                let hold = 0.58 * (weight - ease(0.30 * window));
+                let stretch = 0.10 * pitch * weight;
+                strength * (hold + stretch) * (2.5 - pitch.abs()).clamp(0.0, 1.0)
+            }
+            // Only the bottom of the male register needs support.
+            Self::SoftenFall => (0.38 * (-1.5 - pitch)).clamp(0.0, 0.32) * weight,
+            Self::Rise {
+                target,
+                strength,
+                limit,
+            } => ((target - pitch) * strength).clamp(0.0, limit) * weight,
+        }
+    }
+}
+
+/// A stressed vowel can peak on its first frame and fall away too soon.
+/// Ease into interior accents and carry the change through both joins.
+/// Leave the opening and the phrase-ending melody to their own contours.
+fn delay_accents(tokens: &[TokMeta], pitch: &mut [f32], female: bool) {
+    let mut vowels = tokens.iter().enumerate().filter(|(_, t)| t.ph.is_vowel());
+    vowels.next();
+    vowels.next_back();
+    for (i, vowel) in vowels {
+        if !vowel.accented() {
+            continue;
+        }
+        let k = i * 3;
+        let glide = pitch[k + 1] - pitch[k];
+        // Ease only a falling accent. Taper the correction on shallow
+        // glides so the vowel never reverses direction.
+        let mix = (-4.0 * glide).clamp(0.0, 1.0) * pitch[k + 2].clamp(0.0, 1.0);
+        let (start, end) = if female {
+            (-0.045, 0.075)
+        } else {
+            (-0.055, 0.025)
+        };
+        for j in [k - 2, k] {
+            pitch[j] += mix * start;
+        }
+        for j in [k + 1, k + 3] {
+            pitch[j] += mix * end;
+        }
+    }
+}
+
+/// Shape each phrase in speaker-normalized log pitch before applying
+/// the user's pitch and expressiveness controls.
 pub(super) fn shape_phrases(
     tokens: &[TokMeta],
     durations: &[usize],
@@ -144,13 +268,22 @@ pub(super) fn shape_phrases(
         }
         let phrase = start..end;
         start = end + 1;
-        if female {
+        let strength = if female {
             female_contour(
                 &tokens[phrase.clone()],
                 &durations[phrase.clone()],
                 &mut pitch[phrase.start * channels..end * channels],
                 channels,
                 boundary.feats[0],
+            )
+        } else {
+            0.0
+        };
+        if channels == 3 {
+            delay_accents(
+                &tokens[phrase.clone()],
+                &mut pitch[phrase.start * channels..end * channels],
+                female,
             );
         }
         if boundary.feats[0] == EXCLAMATION {
@@ -175,21 +308,6 @@ pub(super) fn shape_phrases(
             .iter()
             .filter(|t| t.feats[4] == 1)
             .count();
-        // Avoid superimposing a rise on wh-questions, choices and statements.
-        let (target, strength) = match boundary.feats[0] {
-            CONTINUATION if list => (0.25, 0.62),
-            // A single opening interjection ("No, thanks") can stand
-            // alone. Keep its independent contour.
-            CONTINUATION if words > 1 => (0.0, 0.40),
-            YES_NO_QUESTION if female => (1.35, 0.65),
-            // A low yes/no question needs more movement than a short
-            // confirmation, which already carries the preceding rise.
-            YES_NO_QUESTION if phrase.start > 1 && before_tag(tokens, phrase.start - 1) => {
-                (0.80, 0.50)
-            }
-            YES_NO_QUESTION => (1.0, 0.90),
-            _ => continue,
-        };
         let Some(last) = phrase.clone().rfind(|&i| {
             tokens[i].ph.is_vowel()
                 || matches!(
@@ -199,11 +317,56 @@ pub(super) fn shape_phrases(
         }) else {
             continue;
         };
-        // Count backwards in time, excluding trailing frication. An ending
-        // already above target retains the model's contour.
+        let rise = |target, strength| {
+            (
+                Ending::Rise {
+                    target,
+                    strength,
+                    limit: 1.2,
+                },
+                21.0,
+            )
+        };
+        let (ending, window) = match boundary.feats[0] {
+            STATEMENT | WH_QUESTION if female => {
+                // Keep the start of a short phrase at its original pitch.
+                let duration = durations[phrase.start..=last].iter().sum::<usize>() as f32;
+                (
+                    Ending::HoldAccent((2.0 * strength).min(1.0)),
+                    (duration * speed).clamp(1.0, 88.0),
+                )
+            }
+            STATEMENT | WH_QUESTION => (Ending::SoftenFall, 16.0),
+            CONTINUATION if list => rise(0.25, 0.62),
+            // A single opening interjection ("No, thanks") can stand
+            // alone. Keep its independent contour.
+            CONTINUATION if words > 1 => rise(0.0, 0.40),
+            YES_NO_QUESTION if female => rise(1.35, 0.65),
+            // A low yes/no question needs more movement than a short
+            // confirmation, which already carries the preceding rise.
+            YES_NO_QUESTION if phrase.start > 1 && before_tag(tokens, phrase.start - 1) => {
+                rise(0.80, 0.50)
+            }
+            YES_NO_QUESTION => {
+                // Start earlier for the lower voice. Use the onset of
+                // the last sonorant to set one target for the whole glide.
+                let low = (1.0 - pitch[last * channels]).clamp(0.0, 1.0);
+                (
+                    Ending::Rise {
+                        target: 1.0 + 0.80 * low,
+                        strength: 0.97,
+                        limit: 2.0,
+                    },
+                    27.0,
+                )
+            }
+            _ => continue,
+        };
+        // Count backwards in unscaled Mel hops, excluding trailing frication.
+        // Use the same distance at the common endpoint of adjacent phones.
         let mut distance = 0.0;
         for i in (phrase.start..=last).rev() {
-            let span = durations[i] as f32 * speed / 21.0;
+            let span = durations[i] as f32 * speed;
             for endpoint in (0..channels - 1).rev() {
                 let d = distance
                     + if channels == 2 {
@@ -213,12 +376,11 @@ pub(super) fn shape_phrases(
                     } else {
                         0.0
                     };
-                let u = (1.0 - d).max(0.0);
                 let p = &mut pitch[i * channels + endpoint];
-                *p += ((target - *p) * strength).clamp(0.0, 1.2) * u * u * (3.0 - 2.0 * u);
+                *p += ending.adjustment(*p, d, window);
             }
             distance += span;
-            if distance >= 1.0 {
+            if distance >= window {
                 break;
             }
         }
@@ -382,7 +544,7 @@ impl TokMeta {
     }
 
     /// Give stressed vowels room to move while linking weak words more quickly.
-    pub(super) fn duration_accent(&self, female: bool) -> f32 {
+    fn duration_accent(&self, female: bool) -> f32 {
         if self.focus {
             0.08
         } else if female && self.accented() {
@@ -432,6 +594,26 @@ mod tests {
     }
 
     #[test]
+    fn clause_breaks_leave_lists_interjections_and_short_tags_alone() {
+        assert!(pause_hops(14.0, ',', 1.65) > pause_hops(14.0, ',', 1.0));
+        assert_eq!(pause_hops(60.0, ',', 1.65), 20.0);
+        let lexicon = Lexicon::new();
+        for (line, male, female) in [
+            ("If it rains, we can take the bus.", 1.45, 1.65),
+            ("Well, we can take the bus.", 1.0, 1.0),
+            ("We found pears, plums, and a few apples.", 1.0, 1.0),
+            ("You're ready, aren't you?", 0.68, 0.68),
+            ("We can take the bus, or walk.", 1.0, 1.0),
+        ] {
+            let groups = chunks(&build_plan(line, &lexicon));
+            let tokens = &groups[0];
+            let comma = tokens.iter().position(|t| t.punc == ',').unwrap();
+            assert_eq!(comma_scale(tokens, comma, false), male, "{line}");
+            assert_eq!(comma_scale(tokens, comma, true), female, "{line}");
+        }
+    }
+
+    #[test]
     fn exclamation_lift_follows_duration_and_spares_high_notes() {
         let groups = chunks(&build_plan("We made it! We made it.", &Lexicon::new()));
         for (i, tokens) in groups.iter().enumerate() {
@@ -454,6 +636,46 @@ mod tests {
     }
 
     #[test]
+    fn phrase_endings_stay_connected_and_follow_speaking_rate() {
+        let groups = chunks(&build_plan(
+            "The sun has gone down. Where have you been? Have you been home?",
+            &Lexicon::new(),
+        ));
+        assert_eq!(groups.len(), 3);
+        for (index, tokens) in groups.iter().enumerate() {
+            for female in [false, true] {
+                let render = |duration, speed| {
+                    let note = if female { 0.0 } else { -1.8 };
+                    let mut pitch = [note, note, 0.9].repeat(tokens.len());
+                    shape_phrases(
+                        tokens,
+                        &vec![duration; tokens.len()],
+                        &mut pitch,
+                        3,
+                        speed,
+                        female,
+                    );
+                    assert!(pitch.chunks_exact(3).all(|phone| phone[2] == 0.9));
+                    // Exclude the silence at each end.
+                    let spoken = &pitch[3..pitch.len() - 3];
+                    for pair in spoken.windows(6).step_by(3) {
+                        assert_eq!(pair[1], pair[3]);
+                    }
+                    pitch
+                };
+                let normal = render(8, 1.0);
+                assert_eq!(normal, render(4, 2.0));
+                if !female && index < 2 {
+                    let last = 3 * (tokens.len() - 2);
+                    assert_eq!(normal[3], -1.8);
+                    assert!(normal[last] < normal[last + 1]);
+                    assert!(normal[last + 1] < -1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn male_questions_have_more_lift_than_confirmation_tags() {
         let groups = chunks(&build_plan(
             "Are you ready? You're ready, aren't you?",
@@ -468,6 +690,35 @@ mod tests {
         let question = lift(&groups[0]);
         let tag = lift(&groups[1]);
         assert!(tag > 0.0 && tag < question);
+    }
+
+    #[test]
+    fn rhythm_targets_the_vowel_and_respects_short_phrases_and_tags() {
+        let lex = Lexicon::new();
+        let groups = chunks(&build_plan("The long blue road, it leads us home.", &lex));
+        let tokens = &groups[0];
+        let comma = tokens.iter().position(|t| t.punc == ',').unwrap();
+        let vowels: Vec<_> = (1..comma).filter(|&i| tokens[i].ph.is_vowel()).collect();
+        assert_eq!(vowels.len(), 4);
+        let male = rhythm(tokens, false);
+        let female = rhythm(tokens, true);
+        assert_eq!(male[vowels[0]], 0.0);
+        assert!(female[vowels[1]] > 0.0);
+        assert!(female[vowels[2]] < female[vowels[1]]);
+        assert!(female[vowels[3]] > female[vowels[1]]);
+        assert!(male[vowels[3]] > male[vowels[2]]);
+        assert_eq!(male[comma - 1], 0.0); // final /d/
+        assert_eq!(male[comma], 0.0);
+        for line in ["Oh, I see.", "You saw the blue road, right?"] {
+            let groups = chunks(&build_plan(line, &lex));
+            let tokens = &groups[0];
+            let comma = tokens.iter().position(|t| t.punc == ',').unwrap();
+            let last = tokens[..comma]
+                .iter()
+                .rposition(|t| t.ph.is_vowel())
+                .unwrap();
+            assert_eq!(rhythm(tokens, false)[last], 0.0);
+        }
     }
 
     #[test]
@@ -490,14 +741,47 @@ mod tests {
     }
 
     #[test]
+    fn falling_accents_ease_across_voiced_interior_vowels() {
+        let groups = chunks(&build_plan("The bright blue sky.", &Lexicon::new()));
+        let tokens = &groups[0][1..groups[0].len() - 1];
+        let vowels: Vec<_> = (0..tokens.len())
+            .filter(|&i| tokens[i].ph.is_vowel())
+            .collect();
+        assert_eq!(vowels.len(), 4);
+        for female in [false, true] {
+            let mut pitch = [0.0, 0.0, 0.9].repeat(tokens.len());
+            for &i in &vowels[1..3] {
+                pitch[i * 3 - 2] = 0.2;
+                pitch[i * 3] = 0.2;
+            }
+            delay_accents(tokens, &mut pitch, female);
+            for &i in &vowels[1..3] {
+                assert!(pitch[i * 3] < 0.2 && pitch[i * 3 + 1] > 0.0);
+                assert!(pitch[i * 3] > pitch[i * 3 + 1]);
+            }
+            for i in [vowels[0], vowels[3]] {
+                assert_eq!(&pitch[i * 3..i * 3 + 3], &[0.0, 0.0, 0.9]);
+            }
+            assert!(pitch.chunks_exact(3).all(|p| p[2] == 0.9));
+            assert!(pitch.windows(6).step_by(3).all(|pair| pair[1] == pair[3]));
+            for phone in [[0.2, 0.0, 0.0], [0.0, 0.0, 1.0], [-0.6, 0.6, 1.0]] {
+                let before = phone.repeat(tokens.len());
+                let mut pitch = before.clone();
+                delay_accents(tokens, &mut pitch, female);
+                assert_eq!(pitch, before);
+            }
+        }
+    }
+
+    #[test]
     fn female_contour_leaves_wide_glides_and_unvoiced_phrases_alone() {
         let groups = chunks(&build_plan("The blue sky.", &Lexicon::new()));
-        let tokens = &groups[0][1..groups[0].len() - 1];
+        let tokens = &groups[0];
         let durations = vec![8; tokens.len()];
         for phone in [[-1.2, 1.2, 0.85], [0.0, 0.0, 0.0]] {
             let before = phone.repeat(tokens.len());
             let mut pitch = before.clone();
-            female_contour(tokens, &durations, &mut pitch, 3, STATEMENT);
+            shape_phrases(tokens, &durations, &mut pitch, 3, 1.0, true);
             assert_eq!(pitch, before);
         }
     }

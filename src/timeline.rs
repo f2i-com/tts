@@ -9,6 +9,40 @@ use crate::tables::{self, Place, Spec};
 use crate::durations;
 use crate::tune;
 
+mod rhythm;
+
+// Apply fitted controls to the physical source and filter before segment
+// subdivision. No audio, decoder or reference recordings are involved.
+fn articulation(cfg: &VoiceConfig, item: &Flat) -> [f64; 4] {
+    if cfg.articulation.is_empty() {
+        return [1.0, 0.0, 1.0, 0.0];
+    }
+    let mut values = [0i16; 4];
+    let mut add = |key: &str| {
+        if let Some(row) = cfg.articulation.get(key) {
+            for (value, &delta) in values.iter_mut().zip(row) {
+                *value += i16::from(delta);
+            }
+        }
+    };
+    add(item.base.name());
+    if item.base.is_vowel() {
+        if item.stress == 1 { add("stress"); }
+        if item.is_nuclear_word { add("nuclear"); }
+        if item.is_clause_final_word { add("final"); }
+    } else {
+        return [1.0 + f64::from(values[0].clamp(-12, 12)) / 100.0, 0.0, 1.0, 0.0];
+    }
+    let [duration, pitch, level, onset] = values;
+    let cents = std::f64::consts::LN_2 / 1200.0 * cfg.expressiveness.clamp(0.0, 1.0);
+    [
+        1.0 + f64::from(duration.clamp(-12, 12)) / 100.0,
+        f64::from(pitch.clamp(-90, 90)) * cents,
+        10f64.powf(f64::from(level.clamp(-18, 18)) / 200.0),
+        f64::from(onset.clamp(-90, 90)) * cents,
+    ]
+}
+
 pub(crate) fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     if v < lo {
         lo
@@ -116,6 +150,9 @@ pub struct ClauseMeta {
 pub struct Timeline {
     pub segments: Vec<Seg>,
     pub clauses: Vec<ClauseMeta>,
+    /// Per-word pitch offsets in semitones and voiced gains in dB at 20%, 50% and 80%.
+    /// The final two values control pitch range and the terminal pitch shift.
+    pub word_contours: Vec<[f32; 8]>,
 }
 
 struct Flat {
@@ -123,6 +160,7 @@ struct Flat {
     stress: u8,
     /// Momentary tempo of this phone's word (1.0 = the voice's average pace).
     tempo: f64,
+    rhythm: rhythm::Accent,
     /// Momentary vocal effort of this phone's word (1.0 = average).
     effort: f64,
     /// Syllables in the word this phone belongs to.
@@ -471,16 +509,29 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             // Tempo drifts from word to word: each word inherits part of the previous word's
             // pace and adds its own deviation.
             tempo_walk = 0.55 * tempo_walk + 0.835 * rng.gauss();
-            let word_tempo = clause_tempo * (tune("var_word", 0.048) * variation * tempo_walk).exp();
+            let delivery = rhythm::delivery(cfg, clause, ci != 0, wi, Some(wi) == nuclear_word_idx, n_sylls);
+            let word_tempo = delivery.duration * clause_tempo * (tune("var_word", 0.048) * variation * tempo_walk).exp();
             // ... and so does loudness, a little. (It was a decibel or so: of the kinds of
             // unevenness that was the one that cost naturalness instead of adding it -
             // a real voice is louder where the sentence wants it, not at random.)
             let word_effort = (tune("var_effort", 0.025) * variation * rng.gauss()).exp();
             let n_ph = w_obj.phones.len();
+            let mut first_vowel = true;
             for (pi, p) in w_obj.phones.iter().enumerate() {
+                let rhythm = if !p.ph.is_vowel() {
+                    rhythm::Accent::default()
+                } else if p.stress != 1 {
+                    delivery.unstressed
+                } else if first_vowel {
+                    delivery.initial_stress
+                } else {
+                    delivery.stressed
+                };
+                first_vowel &= !p.ph.is_vowel();
                 let next_vowel = w_obj.phones[pi + 1..].iter().find(|q| q.ph.is_vowel());
                 flat.push(Flat {
                     base: p.ph,
+                    rhythm,
                     stress: p.stress,
                     tempo: word_tempo * (tune("var_phone", 0.022) * variation * rng.gauss()).exp(),
                     effort: word_effort,
@@ -545,6 +596,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             let next_base = if i + 1 < n_phones { flat[i + 1].base } else { Ph::SIL };
             let base_is_vowel = base.is_vowel();
 
+            let [timing, pitch, level, onset] = articulation(cfg, item);
+
             // Local pitch movement (a Gaussian bump or dip centred early in the vowel), in log
             // units (0.058 = one semitone): the phrase's main accent stands out most, other
             // stressed content words less, function words sit a little low, and every speaker
@@ -586,12 +639,18 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 }
             }
 
+            // Centre the onset movement near mid-vowel so it does not
+            // inadvertently shift the register of the entire syllable.
+            accent_boost += item.rhythm.height;
+            let pitch = pitch - 0.3 * item.rhythm.onset;
+            let onset = onset + item.rhythm.onset;
+
             // Consonantal microprosody: voiceless obstruents raise the onset F0 of the next vowel.
             let prev_voiceless = matches!(
                 prev_base,
                 Ph::P | Ph::T | Ph::K | Ph::F | Ph::TH | Ph::S | Ph::SH | Ph::CH | Ph::HH
             );
-            let micro_f0 = if base_is_vowel && prev_voiceless { 0.030 * tune("micro_scale", 1.35) } else { 0.0 };
+            let micro_f0 = onset + if base_is_vowel && prev_voiceless { 0.030 * tune("micro_scale", 1.35) } else { 0.0 };
             // Intrinsic pitch: with the tongue high the larynx is pulled up, so close vowels sit
             // a little higher than open ones (semitones between the two; five reference
             // voices have +0.1 to +0.9 where the synthesizer had -0.6: tools/model_gaps.py).
@@ -725,7 +784,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                     prev_same_word: i > 0 && flat[i - 1].word == item.word,
                     next_same_word: i + 1 < n_phones && flat[i + 1].word == item.word,
                 },
-            ) * rate_scale
+            ) * timing
+                * rate_scale
                 * dur_scale
                 * if base_is_vowel {
                     if base == Ph::AX && item.stress == 0 {
@@ -762,11 +822,15 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                     tune("gain_secondary", 1.0)
                 } else {
                     tune("gain_unstressed", 1.10)
-                } * item.effort;
+                } * item.effort * level;
             }
+            // The last vowel still carries the release when followed
+            // by a cluster, as in "last" and "asked".
+            // Whispers and flat delivery keep the short tail envelope.
             let is_phrase_tail_vowel = item.is_clause_final_word
                 && base_is_vowel
-                && (next_base == Ph::SIL || i + 2 >= n_phones);
+                && item.last_syllable
+                && (i + 2 >= n_phones || (!whisper && expressiveness > 0.0));
 
             // 1. Diphthongs: one segment whose tongue glides from the nucleus toward the offglide
             if let Some(dp) = tables::diph(base) {
@@ -794,6 +858,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 seg.stress = item.stress;
                 seg.accent_boost = accent_boost;
                 seg.micro_f0 = micro_f0;
+                seg.intrinsic_f0 = pitch;
                 seg.clause_idx = ci_i;
                 seg.shape = Shape::Vowel;
                 seg.is_phrase_tail = is_phrase_tail_vowel;
@@ -1288,7 +1353,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             seg.stress = item.stress;
             seg.accent_boost = accent_boost;
             seg.micro_f0 = micro_f0;
-            seg.intrinsic_f0 = intrinsic_f0;
+            seg.intrinsic_f0 = intrinsic_f0 + pitch;
             seg.clause_idx = ci_i;
             seg.is_phrase_tail = is_phrase_tail_vowel;
             // Voiced fricatives give up their voicing before a pause and before voiceless
@@ -1470,7 +1535,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
         let pause_ms = if clause.punc == crate::plan::MINOR_BREAK {
             tune("minor_pause_ms", 20.0)
         } else if clause.punc == ',' {
-            if run_on { 55.0 } else { 105.0 }
+            (if run_on { 55.0 } else { 105.0 }) + rhythm::comma_ms(cfg)
         } else if clause.punc == ';' || clause.punc == ':' {
             140.0
         } else if clause.punc == '…' && ci + 1 < n_clauses {
@@ -1545,6 +1610,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
         }
     }
 
+    let word_contours = crate::render::conversation::schedule(plan, &mut segments, cfg);
+
     #[cfg(feature = "dev-hooks")]
     if let Ok(path) = std::env::var("VS_DUR_FILE") {
         apply_duration_overrides(&mut segments, &path);
@@ -1567,6 +1634,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
     Timeline {
         segments,
         clauses: clause_meta,
+        word_contours,
     }
 }
 

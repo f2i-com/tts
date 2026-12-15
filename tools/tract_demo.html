@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vocal tract · tts.computer</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#e8edf0;color:#13202b;font:16px/1.45 "Segoe UI",system-ui,sans-serif}
+  main{width:min(650px,94%);margin:clamp(16px,6vh,70px) auto}
+  header,.row,label,footer{display:flex;align-items:center;justify-content:space-between;gap:.7rem}
+  header,footer{padding:0 .25rem;color:#405465;font-size:.88rem}
+  header strong{letter-spacing:.03em;color:#13202b;font-size:1rem}
+  header span:before{content:"";display:inline-block;width:8px;height:8px;background:#16836b;border-radius:50%;margin-right:.45rem}
+  section{margin:1rem 0;background:white;border:1px solid #ccd8de;border-radius:16px;box-shadow:0 8px 24px #14233109;padding:clamp(16px,4vw,30px)}
+  h1{font:normal clamp(1.8rem,6vw,2.45rem) Georgia,serif;letter-spacing:-.03em;margin:0}
+  button,select,a{font:600 .95rem "Segoe UI",system-ui;padding:.72rem 1rem;border-radius:9px;cursor:pointer}
+  button,select{background:#eff3f5;color:#13202b;border:1px solid #d7e0e6}
+  button:hover,select:hover{filter:brightness(.96)}
+  button:disabled{opacity:.5;cursor:default}
+  select{min-width:120px}
+  #play{background:#bc2258;border-color:transparent;color:white;min-width:110px}
+  textarea{margin:1.2rem 0 .75rem;display:block;width:100%;border:1px solid #bccbd4;color:inherit;border-radius:10px;padding:1rem;font:1.26rem/1.5 Georgia,serif;resize:vertical}
+  canvas{display:block;width:100%;height:76px;background:#13202b;border-radius:9px}
+  #settings{display:grid;grid-template-columns:1fr 1fr;gap:.8rem 1.7rem;margin:1.3rem 0}
+  label{font-size:.93rem;font-weight:600}
+  input{accent-color:#bc2258}
+  input[type=range]{width:100%;margin:.6rem 0 0}
+  output{font:normal .92rem ui-monospace,monospace;color:#80405a}
+  .buttons{display:flex;gap:.5rem;flex-wrap:wrap}
+  #reset{background:none;border:none;padding:.4rem;color:#536674;font-weight:500}
+  audio{width:100%;margin:.6rem 0 0;height:42px}
+  a{color:#a71e4e;padding:0;white-space:nowrap}
+  :focus-visible{outline:3px solid #2388bc;outline-offset:3px}
+  @media(max-width:490px){#settings{grid-template-columns:1fr;gap:.4rem}section{margin:.75rem 0}select{min-width:95px}button{padding:.7rem}#play{min-width:85px}header,footer{flex-wrap:wrap}}
+</style>
+<main>
+  <header><strong>tts.computer</strong><span>{{edition}}</span></header>
+  <section>
+    <div class="row">
+      <h1>Vocal tract</h1>
+      <select id="voice" aria-label="Voice"></select>
+    </div>
+    <textarea id="text" aria-label="Words to speak" rows="3" maxlength="2000">I didn't expect to see you here. How was your trip?</textarea>
+    <canvas id="wave" width="1200" height="150" aria-label="Waveform of the current recording"></canvas>
+    <audio id="audio" controls hidden></audio>
+    <div id="settings">
+      <div><label for="detail">{{control}} <output id="amount"></output></label>
+        <input id="detail" type="range" min="0" max="100"></div>
+      <div><label for="pitch">Pitch <output id="hz"></output></label>
+        <input id="pitch" type="range" min="60" max="350" step="0.5"></div>
+      <div><label for="length">Tract length <output id="cm"></output></label>
+        <input id="length" type="range" min="12.2" max="21.5" step="0.01"></div>
+      <div class="row"><label title="Switch from the neural pulse to a two-mass oscillator"><input type="checkbox" id="folds"> Simulated folds</label>
+        <button id="reset">Reset</button></div>
+    </div>
+    <div class="buttons">
+      <button id="play" disabled>Play</button>
+      <button id="plain" disabled>{{compare}}</button>
+    </div>
+  </section>
+  <footer><span id="status" role="status">Loading voices…</span><a id="save" hidden>Save WAV</a></footer>
+</main>
+<script>
+let profiles;
+const $ = id => document.getElementById(id);
+const sound = $("audio");
+const statusText = $("status");
+let TTS, encodeWav, url, model, defaultMix;
+function show() {
+  $("amount").value = $("detail").value + "%";
+  $("hz").value = $("pitch").value + " Hz";
+  $("cm").value = $("length").value + " cm";
+}
+function reset() {
+  const profile = profiles[$("voice").value];
+  $("detail").value = Math.round((defaultMix ?? profile.tractDetail) * 100);
+  $("pitch").value = profile.pitchHz;
+  $("length").value = profile.tractLengthCm;
+  $("folds").checked = false;
+  show();
+}
+function trace(samples) {
+  const canvas = $("wave"), ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#9cdeec";
+  for (let i = 0; i < 300; i++) {
+    let peak = 0;
+    for (let j = Math.floor(samples.length * i/300); j < samples.length * (i+1)/300; j++)
+      peak = Math.max(peak, Math.abs(samples[j]));
+    const h = Math.max(1, peak * 76);
+    ctx.fillRect(i * 4, 75 - h, 3, 2 * h);
+  }
+}
+function render(plain, play) {
+  const text = $("text").value.trim();
+  if (!text) { $("text").focus(); statusText.textContent = "Enter some text to hear it."; return; }
+  let voice;
+  try {
+    const profile = profiles[$("voice").value];
+    const name = profile.label;
+    const detail = plain ? 0 : Number($("detail").value);
+    voice = new TTS({...profile, pitchHz: Number($("pitch").value), tractLengthCm: Number($("length").value),
+      folds: $("folds").checked, tractDetail: model ? profile.tractDetail : detail / 100});
+    if (model && detail) {
+      voice.loadOverlay(model);
+      voice.setOverlayStrength(detail / 100);
+    }
+    const result = voice.speak(text);
+    if (!result.samples.length) throw Error("Enter some words to hear them.");
+    trace(result.samples);
+    const wav = new Blob([encodeWav(result.samples, result.sampleRate)], {type:"audio/wav"});
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(wav);
+    sound.src = $("save").href = url;
+    $("save").download = name + "-" + detail + ".wav";
+    sound.hidden = $("save").hidden = false;
+    const source = $("folds").checked ? "Simulated folds" : model || detail ? "Neural pulse" : "Equation pulse";
+    statusText.textContent = name + " · " + source + " · " + detail + (model ? "% overlay" : "% detail") + " · " +
+      (result.samples.length / result.sampleRate).toFixed(2) + " s";
+    if (play) sound.play().catch(() => { statusText.textContent = "Press play on the audio player."; });
+  } catch (error) { statusText.textContent = error.message; }
+  finally { voice?.free(); }
+}
+$("voice").onchange = () => { reset(); if (TTS) render(false, false); };
+$("reset").onclick = () => { if (TTS) { reset(); render(false, false); } };
+$("settings").oninput = show;
+$("play").onclick = () => render(false, true);
+$("plain").onclick = () => render(true, true);
+{{decode}}
+async function unpack(data) {
+  const compressed = decodePayload(data);
+  const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).arrayBuffer();
+}
+(async () => {
+  try {
+    const settings = JSON.parse(new TextDecoder().decode(await unpack("{{settings}}")));
+    document.querySelector("style").textContent = settings.css;
+    profiles = settings.profiles;
+    profiles.forEach(({label}, index) => $("voice").append(new Option(label, index)));
+    const encoded = "{{model}}";
+    if (encoded) {
+      model = await unpack(encoded);
+      defaultMix = new DataView(model).getFloat32(20, true);
+    }
+    reset();
+    const {instance} = await WebAssembly.instantiate(await unpack("{{wasm}}"));
+    const w = instance.exports;
+    const glue = new TextDecoder().decode(new Uint8Array(w.memory.buffer, w.tts_glue_ptr(), w.tts_glue_len()));
+    ({TTS, encodeWav} = Function("wasm", glue)(w));
+    $("play").disabled = $("plain").disabled = false;
+    render(false, false);
+  } catch (error) {
+    document.querySelector("main").style.visibility = "visible";
+    statusText.textContent = "Unable to start the voices. " + error.message;
+  }
+})();
+</script>
+</html>

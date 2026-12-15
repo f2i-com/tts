@@ -439,6 +439,30 @@ pub(crate) fn apply_json_options(
             }
             "tone" => number_list_val(value, "tone", &mut next.tone)?,
             "formants" => number_list_val(value, "formants", &mut next.formants)?,
+            "articulation" => {
+                let JsonVal::Obj(rows) = value else {
+                    return Err("articulation must be an object keyed by phone or context".into());
+                };
+                next.articulation.clear();
+                for (key, values) in rows {
+                    if !matches!(key.as_str(), "stress" | "nuclear" | "final")
+                        && !Ph::parse_bytes(key.as_bytes()).is_some_and(|p| p != Ph::SIL && p.name() == key)
+                    {
+                        return Err(format!("unknown articulation key {key:?}"));
+                    }
+                    let JsonVal::Arr(row) = values else {
+                        return Err(format!("expected an array for articulation.{key}"));
+                    };
+                    if row.len() != 4 {
+                        return Err(format!("expected four adjustments for articulation.{key}"));
+                    }
+                    let mut adjusted = [0; 4];
+                    for (v, dest) in row.iter().zip(&mut adjusted) {
+                        *dest = finite_val(v, key)?.round() as i8;
+                    }
+                    next.articulation.insert(key.clone(), adjusted);
+                }
+            }
             "vowels" => {
                 let JsonVal::Obj(v_entries) = value else {
                     return Err("vowels must be an object such as { UW: [1, 1.2, 1] }".into());
@@ -453,7 +477,7 @@ pub(crate) fn apply_json_options(
             }
             _ => {
                 return Err(format!(
-                    "unknown setting {key:?}; the settings are: preset, gender, {}, whisper, folds, seed, tone, formants, vowels",
+                    "unknown setting {key:?}; the settings are: preset, gender, {}, whisper, folds, seed, tone, formants, vowels, articulation",
                     NUMBER_SETTINGS.join(", ")
                 ));
             }
@@ -606,7 +630,15 @@ pub(crate) fn settings_to_json(cfg: &VoiceConfig, extra_id_label: Option<(&str, 
     out.push(']');
 
     sep(&mut out, &mut first);
-    out.push_str("\"vowels\":{");
+    out.push_str("\"articulation\":{");
+    for (i, (key, row)) in cfg.articulation.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, key);
+        out.push_str(&format!(":[{},{},{},{}]", row[0], row[1], row[2], row[3]));
+    }
+    out.push_str("},\"vowels\":{");
     let mut vf = true;
     for (i, v) in cfg.vowels.iter().enumerate() {
         if v.iter().any(|f| (f - 1.0).abs() > 1e-9) {
@@ -692,7 +724,7 @@ fn meta_json_string() -> String {
         "urgent", "fast", "slow", "louder", "softer", "whisper", "laughing", "chuckling", "giggling",
     ];
     out.push_str(",\"styleNames\":[");
-    for (i, s) in styles.iter().enumerate() {
+    for (i, s) in styles.iter().chain(script::DELIVERY_STYLES.iter()).enumerate() {
         if i > 0 {
             out.push(',');
         }

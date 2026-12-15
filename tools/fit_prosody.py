@@ -33,20 +33,26 @@ def training_key(key):
     return int(key.split("_")[1]) % 5 != 4
 
 
-def render(overlay, work, jobs, part):
+def render(overlay, work, jobs, part, *, decoder=False):
     # Each process appends to its own stream, matching the order of its TSV.
     batch = work / f"{part}.tsv"
     features = work / f"{part}.bin"
     batch.write_text("".join(f"{voice}\t{work / (key + '.wav')}\t{text}\n"
                              for key, voice, text in jobs), encoding="utf8")
-    subprocess.run([E.SAY, "--batch", batch, "--overlay", overlay], check=True,
-                   stdout=subprocess.DEVNULL, env={**os.environ, "VS_PROSODY_FILE": str(features)})
+    # The same synthesis plan supplies the vowel stress labels for cadence fitting.
+    result = subprocess.run([E.SAY, "--batch", batch, "--overlay", overlay], check=True,
+                            stdout=subprocess.PIPE, env={**os.environ, "VS_PROSODY_FILE": str(features),
+                                                         "VS_PROSODY_MEL": "1" if decoder else "0"})
+    plans = result.stdout.decode("utf8").splitlines()
+    if len(plans) != len(jobs):
+        raise ValueError("Expected one pronunciation per recording")
     with features.open("rb") as f:
-        for key, voice, _ in jobs:
+        for (key, voice, _), plan in zip(jobs, plans):
             ident, spk, parts, dim = struct.unpack("<4sIII", f.read(16))
-            if ident != b"TSP1" or spk != SPEAKERS.index(voice) or not parts:
+            if ident != (b"TSP2" if decoder else b"TSP1") or spk != SPEAKERS.index(voice) or not parts:
                 raise ValueError(f"Invalid feature record for {key}")
             arrays = []
+            mel_rows, frame_times, extra = [], [], {}
             for _ in range(parts):
                 start, n = struct.unpack("<II", f.read(8))
                 phones = np.fromfile(f, "u1", n)
@@ -55,16 +61,25 @@ def render(overlay, work, jobs, part):
                     offsets.append(struct.unpack("<I", f.read(4))[0])
                     hidden.append(np.fromfile(f, "<f4", n * dim).reshape(n, dim))
                 hops = np.fromfile(f, "u1", n)
+                if decoder:
+                    offset, = struct.unpack("<I", f.read(4))
+                    count = int(hops.sum())
+                    mel_rows.append(np.fromfile(f, "<f4", count * dim).reshape(count, dim))
+                    frame_times.append(start / 200 + np.arange(count) * HOP)
                 edges = start / 200 + np.r_[0, hops.cumsum()] * HOP
                 arrays.append((phones, edges[:-1], edges[1:], *hidden))
-            np.savez(work / key, offsets=offsets, phones=np.concatenate([a[0] for a in arrays]),
+            if decoder:
+                extra = dict(mel_offset=offset, decoder=np.concatenate(mel_rows),
+                             frame_times=np.concatenate(frame_times))
+            np.savez(work / key, **extra, offsets=offsets, arpabet=plan,
+                     phones=np.concatenate([a[0] for a in arrays]),
                      times=np.concatenate([np.stack(a[1:3], axis=1) for a in arrays]),
                      hidden=np.concatenate([np.stack(a[3:]) for a in arrays], axis=1))
         if f.read(1):
             raise ValueError("unexpected trailing features")
 
 
-def collect(overlay, refs, work, workers):
+def collect(overlay, refs, work, workers, *, decoder=False):
     lines = json.loads((refs / "lines.json").read_text(encoding="utf-8-sig"))
     if not isinstance(lines, list) or len(lines) < 5:
         raise ValueError("Provide at least five sentences for the train/validation split")
@@ -79,7 +94,7 @@ def collect(overlay, refs, work, workers):
             raise FileNotFoundError(path)
     work.mkdir(parents=True, exist_ok=False)
     with ThreadPoolExecutor(workers) as pool:
-        tasks = [pool.submit(render, overlay, work, jobs[i::workers], i)
+        tasks = [pool.submit(render, overlay, work, jobs[i::workers], i, decoder=decoder)
                  for i in range(min(workers, len(jobs)))]
         for t in tasks:
             t.result()
@@ -102,7 +117,7 @@ def contours(x, speaker, points):
     return p, e, confidence
 
 
-def vowel_intervals(phones, times, mapped, hidden):
+def vowel_spans(phones, times, mapped, hidden):
     """Add a rhythm target that tolerates shifts in consonant boundaries.
 
     For two neighbouring vowel centres, the interval consists of half of
@@ -112,7 +127,6 @@ def vowel_intervals(phones, times, mapped, hidden):
     vowels = np.flatnonzero((phones >= 1) & (phones <= 16))
     duration = times[:, 1] - times[:, 0]
     centres = times.mean(axis=1)
-    rows, goals = [], []
     for a, b in zip(vowels, vowels[1:]):
         if np.any(phones[a:b] == 0):
             continue
@@ -122,15 +136,32 @@ def vowel_intervals(phones, times, mapped, hidden):
             continue
         factors = (duration[a:b+1] + HOP) / length
         factors[[0, -1]] *= .5
-        rows.append(np.r_[factors @ hidden[a:b+1], factors.sum()])
-        goals.append(np.log(target / length))
+        yield a, b, np.r_[factors @ hidden[a:b+1], factors.sum()], np.log(target / length)
 
+
+def vowel_intervals(phones, times, mapped, hidden):
+    rows, goals = [], []
+    for _, _, row, goal in vowel_spans(phones, times, mapped, hidden):
+        rows.append(row)
+        goals.append(goal)
     x = np.asarray(rows).reshape(-1, hidden.shape[1] + 1)
     y = np.asarray(goals)
     if len(y):
         # Transfer differences in rhythm without imposing the teacher's pace.
         y = np.clip(y - np.median(y), -.35, .35)
     return x, y
+
+
+def aligned_audio(work, refs, key):
+    student, teacher = [E.resample(*E.load(d / (key + ".wav")), SR) for d in (work, refs)]
+    warp = align.warp(student, SR, teacher, SR)
+
+    def map_time(t):
+        # Map the centres of the 25 ms cepstral windows. Average adjacent
+        # frames to limit the effects of individual DTW repeats/skips.
+        return warp(t[..., None] - .0125 + np.array([-.01, 0., .01])).mean(axis=-1) + .0125
+
+    return student, teacher, map_time
 
 
 def measure_pair(job):
@@ -140,14 +171,7 @@ def measure_pair(job):
         duration_hidden = item["hidden"][0]
         # The iSTFT centres frame zero at sample zero.
         times = item["times"] - .5 * HOP
-    student, teacher = [E.resample(*E.load(d / (key + ".wav")), SR) for d in (work, refs)]
-    warp = align.warp(student, SR, teacher, SR)
-
-    def map_time(t):
-        # Map the centres of the 25 ms cepstral windows. Average adjacent
-        # frames to limit the effects of individual DTW repeats/skips.
-        return warp(t[..., None] - .0125 + np.array([-.01, 0., .01])).mean(axis=-1) + .0125
-
+    student, teacher, map_time = aligned_audio(work, refs, key)
     samples = times @ np.array([[.75, .25], [.25, .75]])
     p, e, v = contours(student, speaker, samples)
     rp, re, rv = contours(teacher, speaker, map_time(samples))
@@ -273,6 +297,8 @@ def fit(base, features, targets, weights, rhythm, amounts=(.65, .25, .28),
     silence = phones[train] == 0
     heads = [("duration", 1, [0]), ("pitch", 3, [1, 2]), ("energy", 2, [3, 4])]
     for h, (name, rows, cols) in enumerate(heads):
+        if amounts[h] == 0:
+            continue
         x = np.column_stack((hidden[h], np.ones(len(train))))
         matrix, bias = layer(data, offsets[h], rows, x.shape[1] - 1)
         n = len(cols)  # Leave the third (voicing) row of the pitch head untouched.
@@ -306,6 +332,178 @@ def fit(base, features, targets, weights, rhythm, amounts=(.65, .25, .28),
             after = np.sqrt(np.average(error ** 2, weights=w[valid]))
             print(f"{voice} {name} held-out RMSE {before:.5f} -> {after:.5f}")
     return data
+
+
+def fit_pitch_glides(base, features, targets, weights):
+    """Retune pitch movement without moving either voice into a new register."""
+    hidden, train, female, offsets, phones = features
+    # Isolate the difference between early and late pitch errors. Accenting
+    # a different word can move both samples together, so give the common
+    # error much less weight. Do not infer a slope from a single voiced end.
+    pitch = targets[:, 1:3]
+    w = weights[:, 1:3].copy()
+    voiced = (phones != 0) & (w.min(axis=1) > .4)
+    centre = pitch.mean(axis=1, keepdims=True)
+    goal = .18 * centre.clip(-1., 1.) + (pitch - centre).clip(-.65, .65)
+    goal[~voiced] = 0.
+    w[~voiced] = .20
+    w[phones == 0] = .5
+    w[voiced & (phones <= 16)] *= 1.8
+    if not all(np.any(train & voiced & (female == sex)) for sex in (False, True)):
+        raise ValueError("Need voiced training samples for both voices")
+
+    data = bytearray(base)
+    x = np.column_stack((hidden[1], np.ones(len(train))))[train]
+    matrix, bias = layer(data, offsets[1], 3, x.shape[1] - 1)
+    old = np.vstack((matrix[:2].T, bias[:2])).astype(float)
+    update = solve(x, goal[train], w[train], .04, 1.1, phones[train] == 0)
+
+    # Constrain the average midpoint for each voice, leaving room for
+    # systematic changes in slope across vowels.
+    speaker = np.column_stack((female[train], ~female[train]))
+    means = x.T @ (speaker * w[train].mean(axis=1, keepdims=True))
+    common = np.linalg.lstsq(means.T, means.T @ update.mean(axis=1), rcond=None)[0]
+    update -= common[:, None]
+    new = (old + .61 * update).astype("<f2")
+    if not np.isfinite(new).all():
+        raise ValueError("Non-finite pitch coefficients")
+    # The third output is the voicing decision.
+    matrix[:2], bias[:2] = new[:-1].T, new[-1]
+    return data
+
+
+def vowel_pairs(phones):
+    """Find adjacent vowels in the same phrase and downweight its edges."""
+    vowels = np.flatnonzero((phones > 0) & (phones <= 16))
+    groups = np.cumsum(phones == 0)[vowels]
+    connected = np.diff(groups) == 0
+    i = np.flatnonzero(connected)
+    interior = np.r_[False, connected][i] & np.r_[connected, False][i + 1]
+    return vowels[i], vowels[i + 1], np.where(interior, 1., .52)
+
+
+def final_vowels(work, refs, keys):
+    """Mark the last vowel of each longer reading with its sentence type."""
+    lines = json.loads((refs / "lines.json").read_text(encoding="utf-8-sig"))
+    marks = []
+    for key in keys:
+        with np.load(work / (key + ".npz")) as item:
+            phones = item["phones"]
+        mark = np.full(len(phones), "", dtype="U1")
+        vowels = np.flatnonzero((phones > 0) & (phones <= 16))
+        if len(vowels) >= 4:
+            mark[vowels[-1]] = lines[int(key.split("_")[1])].rstrip()[-1]
+        marks.append(mark)
+    return np.concatenate(marks)
+
+
+def emphasis_update(x, y, reliable, phones, female, endings, original, pitch):
+    """Fit changes in emphasis separately from the slope within a phone."""
+    i, j, weight = vowel_pairs(phones)
+    keep = reliable[i] & reliable[j]
+    if not keep.any():
+        raise ValueError("Need aligned pairs of vowels to fit emphasis")
+    i, j, weight = i[keep], j[keep], weight[keep]
+    limit = .92 if pitch else .34
+    step = x[j] - x[i]
+    target = (y[j] - y[i]).clip(-limit, limit)
+    gram = (step.T * weight) @ step
+    rhs = (step.T * weight) @ target
+
+    # Give the local contour less weight than the difference between
+    # vowels. Anchor uncertain phones and pauses to their original values.
+    weight = np.where(phones == 0, 2.5, np.where(reliable, .32, .22))
+    gram += (x.T * weight) @ x
+    rhs += .32 * x[reliable].T @ y[reliable].clip(-limit, limit)
+    gram += .0048 * len(x) * np.eye(x.shape[1])
+    joined = (phones[1:] != 0) & (phones[:-1] != 0)
+    jump = np.diff(x, axis=0)[joined]
+    gram += .34 * jump.T @ jump
+    update = np.linalg.solve(gram, rhs)
+
+    # Keep each voice's mean. Limit compression of the pitch range, with
+    # a small expansion for the female voice to offset phrase shaping.
+    constraints, goals = [], []
+    for sex in (False, True):
+        use = reliable & (female == sex)
+        if not use.any():
+            raise ValueError("Need reliable training vowels for both voices")
+        z = x[use]
+        constraints.append(z.mean(axis=0))
+        goals.append(0.)
+        # The male voice often drops too low at the end of statements.
+        # The female voice loses level there. Learn a fraction of each
+        # discrepancy while leaving the mean question ending unchanged.
+        if (pitch and not sex) or (not pitch and sex):
+            for mark in (".", "?"):
+                final = use & (endings == mark)
+                if not final.any():
+                    continue
+                row = x[final].mean(axis=0) - z.mean(axis=0)
+                correction = y[final].mean() - y[use].mean()
+                constraints.append(row)
+                amount = .40 if pitch else .54
+                goals.append(amount * correction if mark == "." else 0.)
+        if pitch:
+            prediction = z @ original
+            covariance = (prediction - prediction.mean()) @ z / len(z)
+            constraints.append(covariance)
+            goals.append((-.25 if sex else .34) * (covariance @ update))
+
+    c = np.array(constraints)
+    projected = np.linalg.solve(gram, c.T)
+    return update - projected @ np.linalg.lstsq(c @ projected, c @ update - goals, rcond=None)[0]
+
+
+def fit_emphasis(base, features, targets, weights, endings):
+    """Change pitch and energy together without changing duration or voicing."""
+    hidden, train, female, offsets, phones = features
+    if not train.any() or train.all():
+        raise ValueError("Need both training and validation sentences")
+    data = bytearray(base)
+    for h, name, rows, cols, rate in ((1, "pitch", 3, slice(1, 3), .88),
+                                      (2, "energy", 2, slice(3, 5), .62)):
+        matrix, bias = layer(data, offsets[h], rows, hidden.shape[-1])
+        old = np.vstack((matrix[:2].T, bias[:2])).astype(float)
+        x = np.column_stack((hidden[h], np.ones(len(train))))
+        y = targets[:, cols].mean(axis=1)
+        reliable = (phones > 0) & (phones <= 16) & (weights[:, cols].min(axis=1) > .8)
+        delta = emphasis_update(x[train], y[train], reliable[train], phones[train],
+                                female[train], endings[train], old.mean(axis=1), h == 1)
+        # Shift both endpoints together, keeping the existing glide and
+        # the pitch predictor's separate voicing channel intact.
+        new = (old + rate * delta[:, None]).astype("<f2")
+        if not np.isfinite(new).all():
+            raise ValueError(f"Non-finite {name} update")
+        matrix[:2], bias[:2] = new[:-1].T, new[-1]
+
+        i, j, _ = vowel_pairs(phones)
+        prediction = x @ (new - old).mean(axis=1)
+        for voice in SPEAKERS:
+            held = ~train & reliable & (female == (voice == "female"))
+            valid = held[i] & held[j]
+            if valid.any():
+                before = (y[j] - y[i])[valid]
+                after = before - (prediction[j] - prediction[i])[valid]
+                print(f"{voice} held-out normalised {name} step MAE "
+                      f"{np.mean(abs(before)):.5f} -> {np.mean(abs(after)):.5f}")
+    return data
+
+
+def vowel_dynamics(phones, targets, weights):
+    """Emphasise the shape of well-aligned vowels in the energy fit."""
+    y, w = targets.copy(), weights.copy()
+    # Both quarter points must have a reliable level. In particular, do
+    # not extrapolate a fade from an unmeasurable endpoint or a pause.
+    good = (phones >= 1) & (phones <= 16) & (w[:, 3:].min(axis=1) > .8)
+    levels = y[good, 3:]
+    centre = levels.mean(axis=1, keepdims=True)
+    # The predictor spans the whole vowel. Extrapolate most of the way
+    # from 25/75% to 0/100%, retaining only half the absolute level error
+    # since the reference and student can stress different words.
+    y[good, 3:] = (.52 * centre + 1.8 * (levels - centre)).clip(-.8, .8)
+    w[good, 3:] *= 1.6
+    return y, w
 
 
 BANDS = np.geomspace(125, 10000, 20)
@@ -372,6 +570,11 @@ def main():
     parser.add_argument("references", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--emphasis", action="store_true",
+                      help="Fit pitch and energy changes between neighbouring vowels")
+    mode.add_argument("--vowel-dynamics", action="store_true",
+                      help="Only fit energy, emphasising level changes within vowels")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Select a new output file, keeping the original for comparison")
@@ -385,8 +588,15 @@ def main():
         keys = collect(args.base.resolve(), args.references, work, args.workers)
         print(f"Aligning {len(keys)} reference recordings", flush=True)
         targets, weights, rhythm = align_pairs(base, work, args.references, keys, args.workers)
-        result = fit(base, examples(work, keys), targets, weights, rhythm)
-        fit_postnet(result, work, args.references, keys)
+        features = examples(work, keys)
+        if args.emphasis:
+            result = fit_emphasis(base, features, targets, weights, final_vowels(work, args.references, keys))
+        elif args.vowel_dynamics:
+            targets, weights = vowel_dynamics(features[-1], targets, weights)
+            result = fit(base, features, targets, weights, rhythm, amounts=(0., 0., .42), ridge=.03)
+        else:
+            result = fit(base, features, targets, weights, rhythm)
+            fit_postnet(result, work, args.references, keys)
     with args.output.open("xb") as out:
         out.write(result)
     print(f"Wrote {args.output} ({len(result)} bytes)")

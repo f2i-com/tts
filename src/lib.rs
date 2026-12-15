@@ -254,10 +254,13 @@ impl TTS {
     pub fn load_overlay(&mut self, bytes: &[u8]) -> Result<OverlayGender, String> {
         if NeuralVoice::is_neural_magic(bytes) {
             let nv = Arc::new(NeuralVoice::from_bytes(bytes)?);
+            self.overlay_male = None;
+            self.overlay_female = None;
             self.neural_voice = Some(nv);
             return Ok(OverlayGender::Any);
         }
         let ov = Arc::new(VoiceOverlay::from_bytes(bytes)?);
+        self.neural_voice = None;
         let g = ov.gender;
         match g {
             OverlayGender::Male => self.overlay_male = Some(ov),
@@ -270,7 +273,7 @@ impl TTS {
         Ok(g)
     }
 
-    /// Removes any loaded voice overlays, returning to 100% pure vocal-tract synthesis.
+    /// Removes external overlays. The physical voice keeps its configured tract detail.
     pub fn clear_overlay(&mut self) {
         self.overlay_male = None;
         self.overlay_female = None;
@@ -294,8 +297,11 @@ impl TTS {
         }
     }
 
-    fn apply_overlay_speech(&self, speech: &mut Speech, gender: Gender) {
+    fn apply_overlay_speech(&self, speech: &mut Speech, gender: Gender, singing: bool) {
         if let Some(ov) = self.overlay_for(gender) {
+            if singing && ov.speech_only() {
+                return;
+            }
             polish::apply(ov, &mut speech.samples, &speech.frames, self.overlay_strength);
         }
     }
@@ -307,7 +313,8 @@ impl TTS {
         let spans: Vec<(f64, f64, Gender)> = scripted
             .segments
             .iter()
-            .filter(|s| s.sound.is_none())
+            .filter(|s| s.sound.is_none()
+                && !(s.singing && self.overlay_for(s.gender).is_some_and(VoiceOverlay::speech_only)))
             .map(|s| (s.start, s.end, s.gender))
             .collect();
         polish::apply_segments(
@@ -375,7 +382,7 @@ impl TTS {
             frames::rasterize(&timeline::build_timeline(&plan, &cfg), &cfg)
         };
         let words = word_timings(&plan, &frames);
-        let mut renderer = Renderer::new(frames, &cfg);
+        let mut renderer = Renderer::speech(frames, &cfg);
         let mut samples = renderer.render_all();
         apply_volume(&mut samples, cfg.volume);
         let mut speech = Speech {
@@ -386,7 +393,7 @@ impl TTS {
             words,
             frames: renderer.into_frames(),
         };
-        self.apply_overlay_speech(&mut speech, cfg.gender);
+        self.apply_overlay_speech(&mut speech, cfg.gender, false);
         speech
     }
 
@@ -450,14 +457,14 @@ impl TTS {
         )?;
         let cfg = score.voice.take().unwrap_or_else(|| self.config.clone());
         let mut speech = sing::synthesize_singing(&score, &cfg, &self.lexicon);
-        self.apply_overlay_speech(&mut speech, cfg.gender);
+        self.apply_overlay_speech(&mut speech, cfg.gender, true);
         Ok(speech)
     }
 
     /// Sings a parsed [`SingScore`].
     pub fn sing_score(&self, score: &SingScore) -> Speech {
         let mut speech = sing::synthesize_singing(score, &self.config, &self.lexicon);
-        self.apply_overlay_speech(&mut speech, self.config.gender);
+        self.apply_overlay_speech(&mut speech, self.config.gender, true);
         speech
     }
 
@@ -466,7 +473,7 @@ impl TTS {
     pub fn sing_lyrics(&self, notes: &str, lyrics: &str, bpm: f64) -> Result<Speech, String> {
         let score = sing::pair_notes_and_lyrics(notes, lyrics, bpm, &self.lexicon)?;
         let mut speech = sing::synthesize_singing(&score, &self.config, &self.lexicon);
-        self.apply_overlay_speech(&mut speech, self.config.gender);
+        self.apply_overlay_speech(&mut speech, self.config.gender, true);
         Ok(speech)
     }
 
@@ -497,7 +504,7 @@ impl TTS {
         let (plan, frames, cfg) = self.prepare(text);
         let words = word_timings(&plan, &frames);
         let cal_frames = frames.len().min(STREAM_CALIBRATION_FRAMES);
-        let mut renderer = Renderer::new(frames, &cfg);
+        let mut renderer = Renderer::speech(frames, &cfg);
         let mut pending = Vec::new();
         let mut peak = 0.001f64;
         if cal_frames > 0 {
@@ -662,32 +669,52 @@ mod tests {
         (x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / x.len().max(1) as f64).sqrt()
     }
 
-    /// Average pitch of the voiced part of a signal via autocorrelation.
+    /// Median voiced pitch. Use overlapping windows and normalise each lag
+    /// so changing the formant envelope doesn't favour louder syllables.
     fn estimate_f0(x: &[f32]) -> f64 {
         let sr = SAMPLE_RATE as usize;
-        let win = 1200; // 50 ms
-        let mut votes: Vec<f64> = Vec::new();
-        let mut start = 0;
-        while start + win * 2 < x.len() {
-            let seg = &x[start..start + win * 2];
-            let energy: f64 = seg[..win].iter().map(|&v| (v as f64).powi(2)).sum();
-            if energy / win as f64 > 0.004 {
-                let (mut best_lag, mut best) = (0usize, 0.0f64);
-                for lag in (sr / 400)..(sr / 60) {
-                    let c: f64 = (0..win).map(|i| seg[i] as f64 * seg[i + lag] as f64).sum();
-                    if c > best {
-                        best = c;
-                        best_lag = lag;
-                    }
+        let win = sr / 20; // 50 ms
+        let mut votes = Vec::new();
+        for seg in x.windows(win + sr / 60).step_by(sr / 100) {
+            let energy: f64 = seg[..win].iter().map(|&v| f64::from(v).powi(2)).sum();
+            if energy / win as f64 <= 0.02_f64.powi(2) {
+                continue;
+            }
+            let (mut best_lag, mut best) = (0, 0.3);
+            for lag in (sr / 400)..(sr / 60) {
+                let mut dot = 0.0;
+                let mut shifted = 0.0;
+                for i in 0..win {
+                    let y = f64::from(seg[i + lag]);
+                    dot += f64::from(seg[i]) * y;
+                    shifted += y * y;
                 }
-                if best_lag > 0 && best > 0.3 * energy {
-                    votes.push(sr as f64 / best_lag as f64);
+                let score = dot / (energy * shifted).sqrt().max(1e-12);
+                // On a periodic signal, a multiple of the period can
+                // tie the first peak to within floating-point noise.
+                if score > best + 1e-6 {
+                    best = score;
+                    best_lag = lag;
                 }
             }
-            start += win;
+            if best_lag > 0 {
+                votes.push(sr as f64 / best_lag as f64);
+            }
         }
-        votes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        votes.sort_by(f64::total_cmp);
         votes.get(votes.len() / 2).copied().unwrap_or(0.0)
+    }
+
+    #[test]
+    fn pitch_estimate_includes_quiet_voiced_intervals() {
+        let sr = SAMPLE_RATE as usize;
+        let samples: Vec<f32> = (0..sr)
+            .map(|i| {
+                let (amplitude, hz) = if i < sr / 4 { (0.2, 100.0) } else { (0.04, 160.0) };
+                amplitude * (std::f32::consts::TAU * hz * i as f32 / sr as f32).sin()
+            })
+            .collect();
+        assert!((estimate_f0(&samples) - 160.0).abs() < 1.0);
     }
 
     #[test]

@@ -286,6 +286,27 @@ fn switch_keeping_listener(cfg: &mut VoiceConfig, mut next: VoiceConfig) {
     *cfg = next;
 }
 
+// Same order as tools/fit_expression.py. These are small relative
+// adjustments, so switching style keeps the selected character.
+pub(crate) const DELIVERY_STYLES: [&str; 10] = [
+    "curious", "delighted", "reassuring", "surprised", "hesitant",
+    "disappointed", "inviting", "relieved", "playful", "casual",
+];
+
+fn learned_style(cfg: &mut VoiceConfig, name: &str) -> bool {
+    let Some(i) = DELIVERY_STYLES.iter().position(|s| *s == name) else {
+        return false;
+    };
+    let data: &[u8; 40] = std::hint::black_box(include_bytes!("render/expression.bin"));
+    let x = |k: usize| f64::from(data[4 * i + k] as i8);
+    cfg.whisper = false;
+    cfg.pitch_hz = clamp(cfg.pitch_hz * (x(0) / (48. * 12.)).exp2(), 60., 350.);
+    cfg.expressiveness = clamp(cfg.expressiveness * (x(1) / 500.).exp(), 0., 3.);
+    cfg.speed = clamp(cfg.speed * (x(2) / 500.).exp(), 0.55, 1.75);
+    cfg.pauses = clamp(cfg.pauses * (x(3) / 500.).exp(), 0.3, 3.);
+    true
+}
+
 /// Applies expressive style shorthands (`excited`, `calm`, `sad`, `whisper`, `fast`, etc.).
 pub fn apply_style_preset(cfg: &mut VoiceConfig, style: &str) -> bool {
     match style.trim().to_ascii_lowercase().as_str() {
@@ -386,7 +407,7 @@ pub fn apply_style_preset(cfg: &mut VoiceConfig, style: &str) -> bool {
             cfg.laughter = 0.9;
             true
         }
-        _ => false,
+        name => learned_style(cfg, name),
     }
 }
 
@@ -765,6 +786,9 @@ fn try_parse_bracket_tag(
             "room" => {
                 test_cfg.room = apply_numeric_mod(test_cfg.room, v, false).ok_or(())?;
             }
+            "tractdetail" => {
+                test_cfg.tract_detail = apply_numeric_mod(test_cfg.tract_detail, v, false).ok_or(())?;
+            }
             "pitchcoupling" => {
                 test_cfg.pitch_coupling = apply_numeric_mod(test_cfg.pitch_coupling, v, false).ok_or(())?;
             }
@@ -968,6 +992,7 @@ pub(crate) fn render_inhale_cue(duration_ms: f64, intensity: f64, cfg: &VoiceCon
             t_sec: i as f64 * FRAME_SEC,
             clause_idx: -1,
             micro_f0: 0.0,
+            source_pitch_offset_hz: 0.,
             f0: cfg.pitch_hz,
             f1: 520.0 * (1.0 + (scale - 1.0) * 0.8),
             f2: 1500.0 * scale,
@@ -1025,6 +1050,7 @@ fn silent_frames(duration_ms: f64, ref_cfg: &VoiceConfig) -> (Vec<f32>, Vec<Fram
             t_sec: i as f64 * FRAME_SEC,
             clause_idx: -1,
             micro_f0: 0.0,
+            source_pitch_offset_hz: 0.,
             f0: ref_cfg.pitch_hz,
             f1: s.f1,
             f2: s.f2,
@@ -1219,7 +1245,7 @@ pub fn synthesize_cues_with_neural(
                     let frs_in = frames::rasterize(&tl, &cfg);
                     let cue_words = crate::word_timings(&plan, &frs_in);
 
-                    let mut renderer = Renderer::new(frs_in, &cfg);
+                    let mut renderer = Renderer::speech(frs_in, &cfg);
                     let n_f = renderer.frames().len();
                     let mut pcm = vec![0.0f32; n_f * SAMPLES_PER_FRAME];
                     if !pcm.is_empty() {

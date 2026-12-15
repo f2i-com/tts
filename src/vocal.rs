@@ -482,6 +482,7 @@ impl Take<'_> {
             t_sec: i as f64 * FRAME_MS / 1000.0,
             clause_idx: -1,
             micro_f0: 0.0,
+            source_pitch_offset_hz: 0.,
             f0: clamp(cfg.pitch_hz * p.pitch, 55.0, 500.0),
             f1,
             f2,

@@ -1,6 +1,6 @@
 {
   "name": "tts",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -8,6 +8,7 @@
   "scripts": {
     "build": "node tools/build_wasm.mjs && node tools/build_site.mjs",
     "build:wasm": "node tools/build_wasm.mjs",
+    "build:tract": "node tools/build_wasm.mjs && node tools/build_tract_demo.mjs --model",
     "build:site": "node tools/build_site.mjs",
     "test": "cargo test --release && node tests/smoke.mjs",
     "eval": "python tools/eval.py score --tag current",

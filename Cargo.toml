@@ -1,6 +1,6 @@
 [package]
 name = "tts"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 license = "Apache-2.0"
 homepage = "https://tts.computer"
@@ -24,3 +24,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[[example]]
+name = "conversation"
+required-features = ["dev-hooks"]

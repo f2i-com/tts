@@ -3,8 +3,8 @@
     python tools/pack_neural.py original.ttsn overlays/neural.ttsn
     python tools/pack_neural.py --speech-only overlays/neural.ttsn speech.ttsn
 
-Requires NumPy for quantization only. The second command just removes the SFX
-bank from a v3 or v4 overlay and needs only Python's standard library.
+Quantization and vocoder editing require NumPy. Removing the SFX bank from
+a v3 or v4 overlay needs only Python's standard library.
 """
 import argparse
 import hashlib
@@ -81,6 +81,146 @@ def encode(data, alphabet=256):
 # The scale stream needs its own frequency table. On smaller matrices
 # a byte per index is cheaper. Keep this cutoff in sync with packed.rs.
 SCALE_THRESHOLD = 4096
+
+
+def _scale_bytes(indices):
+    return encode(indices) if len(indices) >= SCALE_THRESHOLD else indices
+
+
+def pack_int4(codes, table, indices):
+    """Serialize a complete v4 INT4 tensor with signed codes and 32-column groups."""
+    import numpy as np
+
+    codes, table, indices = map(np.asarray, (codes, table, indices))
+    if (codes.ndim != 2 or not codes.size or codes.shape[1] % 32
+            or codes.dtype.kind not in "iu" or codes.min() < -8 or codes.max() > 7):
+        raise ValueError("expected a matrix of signed INT4 codes in groups of 32")
+    rows, cols = codes.shape
+    if (indices.shape != (rows, cols // 32) or indices.dtype.kind not in "iu"
+            or indices.min() < 0 or indices.max() > 255):
+        raise ValueError("expected a byte index for each INT4 group")
+    if (table.shape != (256,) or not np.isfinite(table).all()
+            or table.min() < 0 or table.max() > np.finfo(np.float16).max):
+        raise ValueError("expected a table of 256 finite, nonnegative float16 scales")
+
+    unsigned = (codes.astype("i1") + 8).astype("u1")
+    packed = unsigned[:, ::2] | (unsigned[:, 1::2] << 4)
+    return (struct.pack("<BII", 2, rows, cols) + table.astype("<f2").tobytes()
+            + _scale_bytes(indices.astype("u1").tobytes()) + encode(packed.tobytes()))
+
+
+def _tensor_counts(source):
+    """Tensor counts in storage order for v2 through v4."""
+    _, _, enc, dec, _, _, _, post, _, _, voc = struct.unpack_from("<11I", source, 4)
+    return (
+        6 + 16 * enc + 2,          # embeddings, encoder, norm
+        3 * 10 + 3 * 2,            # duration, pitch and energy, projections
+        9 * dec + 4 * post + 2,    # decoder, Mel output and PostNet
+        4 + 9 * voc + 4,           # Vocos input, blocks, norm and head
+    )
+
+
+class _V4Reader:
+    """Read tensor streams up to the sound bank, mirroring src/neural/packed.rs."""
+
+    def __init__(self, source):
+        if len(source) < 88 or source[:8] != b"TTSN\x04\0\0\0":
+            raise ValueError("expected a TTSN v4 overlay")
+        bank, = struct.unpack_from("<I", source, 84)
+        if not 88 < bank <= len(source) - 4:
+            raise ValueError("invalid sound bank offset")
+        self.data = memoryview(source)[:bank]
+        self.pos = 88
+
+    def take(self, n):
+        end = self.pos + n
+        if end > len(self.data):
+            raise ValueError("truncated TTSN tensor stream")
+        data = self.data[self.pos:end]
+        self.pos = end
+        return data
+
+    def decode(self, n):
+        # Interleaved rANS streams have no length prefix. Even acoustic
+        # tensors we discard must be decoded to find the vocoder.
+        table = []
+        for symbol in range(256):
+            freq = self.take(1)[0]
+            if freq >= 128:
+                high = self.take(1)[0]
+                if not high:
+                    raise ValueError("noncanonical TTSN frequency")
+                freq = (freq & 127) | (high << 7)
+            if len(table) + freq > 4096:
+                raise ValueError("invalid TTSN frequency table")
+            table.extend((symbol, freq, offset) for offset in range(freq))
+        if len(table) != 4096:
+            raise ValueError("incomplete TTSN frequency table")
+        states = list(struct.unpack("<4I", self.take(16)))
+        if min(states) < 65536:
+            raise ValueError("invalid TTSN coder state")
+        data = bytearray(n)
+        for i in range(n):
+            state = states[i & 3]
+            data[i], freq, offset = table[state & 4095]
+            state = (state >> 12) * freq + offset
+            if state < 65536:
+                state = (state << 16) | int.from_bytes(self.take(2), "little")
+            states[i & 3] = state
+        if states != [65536] * 4:
+            raise ValueError("corrupt TTSN code stream")
+        return data
+
+    def tensor(self):
+        import numpy as np
+
+        tag, rows, cols = struct.unpack("<BII", self.take(9))
+        count = rows * cols
+        # Bound decoded allocations by the largest supported PostNet
+        # convolution (1024 channels and a five-sample kernel).
+        if not 0 < count <= 1024 * 1024 * 5:
+            raise ValueError("invalid TTSN tensor size")
+        if tag == 0:
+            values = np.frombuffer(self.take(count * 2), "<f2").astype("f4")
+            return values if rows == 1 else values.reshape(rows, cols)
+        if tag == 1:
+            scales = np.frombuffer(self.take(rows * 4), "<f4")
+            codes = np.frombuffer(self.decode(count), "i1").reshape(rows, cols)
+            return codes * scales[:, None]
+        if tag != 2 or cols % 32:
+            raise ValueError(f"unexpected tensor {tag} with shape {rows} x {cols}")
+        table = np.frombuffer(self.take(512), "<f2").astype("f4")
+        groups = count // 32
+        raw = self.decode(groups) if groups >= SCALE_THRESHOLD else self.take(groups)
+        scales = table[np.frombuffer(raw, "u1")].reshape(rows, cols // 32)
+        packed = np.frombuffer(self.decode(count // 2), "u1")
+        codes = np.empty(count, dtype="i1")
+        codes[::2] = packed & 15
+        codes[1::2] = packed >> 4
+        codes -= 8
+        return codes.reshape(rows, cols), scales
+
+
+def read_vocoder(source: bytes):
+    """Return (blocks_start, blocks_end, tensors) from a TTSN v4 overlay.
+
+    The byte range spans only the ConvNeXt blocks. The tensor list includes
+    the input convolution and norm, all blocks, the final norm and the head.
+    INT4 tensors are (signed codes, float32 group scales). Other tensors are
+    float32 matrices or flat vectors.
+    """
+    reader = _V4Reader(source)
+    encoder, predictors, decoder, vocoder = _tensor_counts(source)
+    for _ in range(encoder + predictors + decoder):
+        reader.tensor()
+    tensors = [reader.tensor() for _ in range(4)]
+    blocks_start = reader.pos
+    tensors.extend(reader.tensor() for _ in range(vocoder - 8))
+    blocks_end = reader.pos
+    tensors.extend(reader.tensor() for _ in range(4))
+    if reader.pos != len(reader.data):
+        raise ValueError("incorrect TTSN sound bank offset")
+    return blocks_start, blocks_end, tensors
 
 
 def mel_residuals(mel):
@@ -161,17 +301,15 @@ def pack(source, speech_only, *, steps=(4, 5, 3), offsets=None):
                 table = np.exp(lo + np.arange(256) * delta)
                 out.extend(table.astype("<f2").tobytes())
                 indices = np.rint((logs - lo) / delta).astype("u1").tobytes()
-                out.extend(encode(indices) if len(indices) >= SCALE_THRESHOLD else indices)
+                out.extend(_scale_bytes(indices))
                 out.extend(encode(take(n // 2)))
             else:
                 raise ValueError(f"unexpected tensor {tag} with shape {rows} x {cols}")
 
-    _, _, enc, dec, _, mels, _, post, _, _, voc = struct.unpack_from("<11I", source, 4)
+    mels, = struct.unpack_from("<I", source, 24)
     encoder, decoder, vocoder = steps
-    tensors(6 + 16 * enc + 2, encoder)         # embeddings, encoder, norm
-    tensors(3 * 10 + 3 * 2, encoder)           # duration, pitch and energy, projections
-    tensors(9 * dec + 4 * post + 2, decoder)   # decoder, Mel output and PostNet
-    tensors(4 + 9 * voc + 4, vocoder)          # Vocos input, blocks, norm and head
+    for count, step in zip(_tensor_counts(source), (encoder, encoder, decoder, vocoder)):
+        tensors(count, step)
     struct.pack_into("<I", out, 84, len(out))
     if speech_only or pos == len(source):
         return out + bytes(4)

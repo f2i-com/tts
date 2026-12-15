@@ -3,9 +3,11 @@
 //
 //   npm run build
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildStudio } from "./build_studio.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkgDir = path.join(root, "pkg");
@@ -21,16 +23,17 @@ if (!fs.existsSync(path.join(pkgDir, "tts.wasm"))) {
   });
 }
 
+buildStudio();
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(distDir, "profiles"), { recursive: true });
 fs.mkdirSync(path.join(distDir, "overlays"), { recursive: true });
 
 // 1. Copy WebAssembly engine + ES module loader + TypeScript types to root of dist/
-for (const file of ["tts.wasm", "tts.js", "tts.d.ts"]) {
+for (const file of ["tts.wasm", "tts.js", "tts.d.ts", "studio.js"]) {
   fs.copyFileSync(path.join(pkgDir, file), path.join(distDir, file));
 }
 
-// 2. Copy speaker profiles (`./profiles/*.json`) and optional overlays (`./overlays/*.ttso`)
+// 2. Copy speaker profiles and optional .ttso / .ttsn overlays.
 for (const entry of fs.readdirSync(profilesDir)) {
   if (entry.endsWith(".json")) {
     fs.copyFileSync(path.join(profilesDir, entry), path.join(distDir, "profiles", entry));
@@ -45,15 +48,24 @@ if (fs.existsSync(overlaysDir)) {
 }
 
 // 3. Copy demo HTML + CSS, and rewrite `../pkg/`, `../profiles/`, `../overlays/` to `./` in `dist/app.js`
-fs.copyFileSync(path.join(demoDir, "index.html"), path.join(distDir, "index.html"));
+const index = fs.readFileSync(path.join(demoDir, "index.html"), "utf8")
+  .replace("../pkg/studio.js", "./studio.js");
+fs.writeFileSync(path.join(distDir, "index.html"), index);
 fs.copyFileSync(path.join(demoDir, "styles.css"), path.join(distDir, "styles.css"));
 
 const appSrc = fs.readFileSync(path.join(demoDir, "app.js"), "utf8");
 const distApp = appSrc
   .replace('from "../pkg/tts.js"', 'from "./tts.js"')
   .replace("fetch(`../profiles/${id}.json`)", "fetch(`./profiles/${id}.json`)")
-  .replace("fetch(`../overlays/${gender}.ttso`)", "fetch(`./overlays/${gender}.ttso`)")
-  .replace('fetch("../overlays/neural.ttsn")', 'fetch("./overlays/neural.ttsn")');
+  .replace("`../overlays/${gender}.ttso`", "`./overlays/${gender}.ttso`")
+  // Give each static overlay URL its own cache key.
+  .replace(/\.\.\/overlays\/([\w-]+\.tts[no])/g, (_, file) => {
+    const url = `./overlays/${file}`;
+    const model = path.join(distDir, url);
+    if (!fs.existsSync(model)) return url;
+    const hash = createHash("sha256").update(fs.readFileSync(model)).digest("hex");
+    return `${url}?v=${hash.slice(0, 16)}`;
+  });
 
 if (distApp.includes("../pkg/") || distApp.includes("../profiles/") || distApp.includes("../overlays/")) {
   throw new Error("Unrewritten parent-relative path remained in dist/app.js");

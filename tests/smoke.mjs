@@ -6,9 +6,27 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkedModelSize, embeddedModelSize } from "../tools/build_studio.mjs";
+import { encodePayload, decodePayload } from "../tools/inline_payload.mjs";
+import { checkPhysicalLipSync } from "./physical_lipsync.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const wasmBytes = fs.readFileSync(path.join(root, "pkg", "tts.wasm"));
+
+// Exercise every trailing padding length and adjacent escaped groups.
+// The inline decoder must also survive UTF-8 and JS string parsing.
+{
+  const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+  const decode = Function("return " + decodePayload.toString())();
+  for (const source of [bytes, new Uint8Array(32)]) {
+    for (let n = 0; n <= source.length; n++) {
+      const input = source.subarray(0, n);
+      const payload = Buffer.from(encodePayload(input)).toString("utf8");
+      assert.doesNotMatch(payload, /[\0\r\n"<\\]/);
+      assert.deepEqual(decode(Function('return "' + payload + '"')()), input);
+    }
+  }
+}
 
 // --- 1. Pure single-file `tts.wasm` test (ZERO `.js` files, ZERO external imports!) -------
 const rawMod = new WebAssembly.Module(wasmBytes);
@@ -251,6 +269,13 @@ assert.ok(Math.abs(TTS.noteToHz("A4") - 440) < 0.01);
 assert.equal(TTS.noteToHz("R"), 0);
 assert.ok(TTS.voiceIds().includes("soprano") && TTS.voiceIds().includes("woman_a"));
 assert.ok(TTS.styleNames().includes("excited"));
+for (const style of ["delighted", "hesitant", "reassuring", "surprised", "playful",
+  "relieved", "inviting", "disappointed", "curious", "casual"]) {
+  assert.ok(TTS.styleNames().includes(style));
+  const line = female.speakScript(`[female, ${style}] Can we go now?`);
+  assert.deepEqual(line.words.map(w => w.word), ["can", "we", "go", "now"]);
+  assert.ok(line.samples.every(Number.isFinite));
+}
 
 const dialogue = female.speakScript(
   "[male, speed=0.95] Hello there! [pause=180ms] [female, excited, speed=1.18] Hi! Can we sing too? [soprano, sing bpm=120] C5:1=Yes G4:1.5=we C5:2=can! [/sing]"
@@ -403,6 +428,154 @@ straight.free();
 amused.free();
 maleBase.free();
 
+// The Qwen-fitted profiles use only the physical renderer. Settings survive
+// serialization, independent control edits and switching speakers in a script.
+{
+  const physical = new TTS("male");
+  const line = "You found my glasses on the kitchen shelf.";
+  for (const gender of ["male", "female"]) {
+    const data = fs.readFileSync(path.join(root, "profiles", `qwen_${gender}.json`));
+    assert.ok(data.length < 1024);
+    const profile = JSON.parse(data);
+    physical.configure(gender);
+    const settings = physical.configure(profile);
+    assert.equal(physical.hasOverlay(), false);
+    assert.deepEqual(settings.articulation, profile.articulation);
+    const fitted = physical.speak(line);
+    assert.ok(fitted.samples.every(v => Number.isFinite(v) && Math.abs(v) <= 1));
+    assert.ok(settings.tractDetail > 0 && settings.tractDetail <= 1);
+    physical.configure({ tractDetail: 0 });
+    const plain = physical.speak(line);
+    assert.notDeepEqual(plain.samples, fitted.samples);
+    assert.deepEqual(plain.phones, fitted.phones);
+    assert.deepEqual(plain.words, fitted.words);
+    assert.deepEqual(plain.acoustics, fitted.acoustics);
+    physical.configure({ tractDetail: settings.tractDetail });
+    assert.deepEqual(physical.speak(line).samples, fitted.samples);
+    physical.configure({ articulation: {} });
+    assert.notDeepEqual(physical.speak(line).samples, fitted.samples);
+    physical.configure(JSON.parse(JSON.stringify(settings)));
+    assert.deepEqual(physical.speak(line).samples, fitted.samples);
+    physical.registerVoice(`fit_${gender}`, settings);
+    physical.configure({ tractLengthCm: settings.tractLengthCm + 1 });
+    const longer = physical.speak(line);
+    assert.deepEqual(longer.phones, fitted.phones);
+    assert.notDeepEqual(longer.samples, fitted.samples);
+    assert.deepEqual(physical.settings.articulation, settings.articulation);
+    physical.configure({ folds: !settings.folds });
+    assert.notDeepEqual(physical.speak(line).samples, longer.samples);
+  }
+  const both = physical.speakScript("[fit_male] Ready? [fit_female] Let's go.");
+  assert.deepEqual(both.segments.map(s => s.gender), ["male", "female"]);
+  assert.equal(physical.hasOverlay(), false);
+  const previous = physical.settings;
+  assert.throws(() => physical.configure({ articulation: { XX: [1, 2, 3, 4] } }), /articulation/);
+  assert.throws(() => physical.configure({ articulation: { AA: [1, 2] } }), /articulation/);
+  assert.deepEqual(physical.settings, previous);
+  physical.free();
+}
+
+// All physical profiles share one optional speech filter.
+{
+  const model = fs.readFileSync(path.join(root, "overlays", "tract.ttso"));
+  assert.equal(model.readUInt32LE(4), 6);
+  checkPhysicalLipSync(TTS, model);
+  // v4 appends two 6-bit pulse matrices to v2, with f32 scales and biases.
+  const legacy = Buffer.from(model.subarray(0, 943_768));
+  legacy.writeUInt32LE(2, 4);
+  const pulseBytes = (cols, rows) => (cols * 6 / 8 + 8) * rows;
+  const baseSize = legacy.length + pulseBytes(200, 216) + pulseBytes(216, 16);
+  const base = Buffer.from(model.subarray(0, baseSize));
+  base.writeUInt32LE(4, 4);
+  // Each pass has its own mix, projection, two layer norms, six temporal
+  // blocks and a complex mask and breath projection.
+  const stageSize = d => {
+    const block = d * (16 + 8 + 4 * d + 24 + 4);
+    return 4 + (304 + 8) * d + 16 * d + 6 * block + (d + 8) * 544;
+  };
+  const v5Size = baseSize + stageSize(224);
+  const v5 = Buffer.from(model.subarray(0, v5Size));
+  v5.writeUInt32LE(5, 4);
+  assert.equal(model.length, v5Size + stageSize(192));
+  assert.ok(model.readFloatLE(v5Size) > 0 && model.readFloatLE(v5Size) <= 1);
+  const embedded = embeddedModelSize(Buffer.from(w.memory.buffer));
+  const binaries = ["render", "polish"].flatMap(dir => {
+    const folder = path.join(root, "src", dir);
+    return fs.readdirSync(folder).filter(file => file.endsWith(".bin")).map(file => path.join(folder, file));
+  });
+  assert.ok(binaries.includes(path.join(root, "src", "render", "phonation.bin")));
+  assert.equal(embedded, binaries.reduce((total, file) => total + fs.statSync(file).size, 0));
+  assert.throws(() => embeddedModelSize(Buffer.alloc(0)), /Missing or stale/);
+  assert.ok(checkedModelSize(model.length, embedded) < 5_000_000);
+  assert.equal(checkedModelSize(4_999_999 - embedded, embedded), 4_999_999);
+  assert.throws(() => checkedModelSize(5_000_000 - embedded, embedded), /5 MB/);
+  assert.ok(model.readFloatLE(baseSize) > 0 && model.readFloatLE(baseSize) <= 1);
+  const v = new TTS("male");
+  assert.equal(v.loadOverlay(model), "any");
+  const line = "Let's catch up over coffee.";
+  const differs = (a, b) => a.samples.some((x, i) => Math.abs(x - b.samples[i]) > 1e-4);
+  for (const gender of ["male", "female"]) {
+    const profile = JSON.parse(fs.readFileSync(path.join(root, "profiles", `qwen_${gender}.json`)));
+    const plain = new TTS(profile);
+    v.configure(gender);
+    v.configure(profile);
+    const raw = plain.speak(line);
+    const checkFilter = () => {
+      const speech = v.speak(line);
+      assert.equal(speech.samples.length, raw.samples.length);
+      assert.deepEqual(speech.phones, raw.phones);
+      assert.deepEqual(speech.words, raw.words);
+      assert.ok(speech.samples.every(x => Number.isFinite(x) && Math.abs(x) <= 1));
+      assert.ok(differs(speech, raw), `${gender} speech filter must affect the waveform`);
+      v.setOverlayStrength(0);
+      assert.deepEqual(v.speak(line).samples, raw.samples);
+      v.setOverlayStrength(null);
+      assert.deepEqual(v.speak(line).samples, speech.samples);
+      return speech;
+    };
+    const refined = checkFilter();
+    assert.equal(v.loadOverlay(v5), "any");
+    const firstPass = checkFilter();
+    assert.ok(differs(refined, firstPass), `v6 must change ${gender} speech compared to v5`);
+    const zeroMix = Buffer.from(model);
+    zeroMix.writeFloatLE(0, v5Size);
+    assert.equal(v.loadOverlay(zeroMix), "any");
+    assert.deepEqual(v.speak(line).samples, firstPass.samples);
+    assert.equal(v.loadOverlay(base), "any");
+    const pulses = checkFilter();
+    assert.ok(differs(firstPass, pulses), `v5 must change ${gender} speech compared to v4`);
+    zeroMix.writeFloatLE(0, baseSize);
+    assert.equal(v.loadOverlay(zeroMix), "any");
+    assert.deepEqual(v.speak(line).samples, pulses.samples);
+    assert.equal(v.loadOverlay(legacy), "any");
+    const previous = checkFilter();
+    assert.ok(differs(refined, previous), `v6 must change ${gender} speech compared to v2`);
+    // A v6 header on a v2-sized file must fail without replacing the active model.
+    assert.throws(() => v.loadOverlay(model.subarray(0, legacy.length)), /truncated/);
+    assert.deepEqual(v.speak(line).samples, previous.samples);
+    assert.equal(v.loadOverlay(model), "any");
+    assert.deepEqual(v.speak(line).samples, refined.samples);
+    assert.throws(() => v.loadOverlay(model.subarray(0, -1)), /truncated/);
+    assert.deepEqual(v.speak(line).samples, refined.samples);
+    for (const render of [
+      t => t.sing("C4:1 D4:1", "take care", 120),
+      t => t.sound("sigh"),
+      t => t.speakScript("[whisper] Take care."),
+    ]) assert.deepEqual(render(v).samples, render(plain).samples);
+    for (const change of [
+      { tractLengthCm: profile.tractLengthCm + 1 },
+      { formants: [1.08, 0.96, 1, 1, 1] },
+      { pitchHz: profile.pitchHz * 1.12 },
+    ]) {
+      v.configure(gender);
+      v.configure({ ...profile, ...change });
+      assert.ok(differs(v.speak(line), refined), `Shared model must preserve ${Object.keys(change)[0]}`);
+    }
+    plain.free();
+  }
+  v.free();
+}
+
 // Optional client-CPU voice polish overlay (.ttso)
 {
   const ovVoice = new TTS("male");
@@ -422,15 +595,64 @@ maleBase.free();
   assert.ok(scriptAudio.samples.length > 24000);
   ovVoice.clearOverlay();
   assert.equal(ovVoice.hasOverlay(), false);
-  const neuralPath = path.join(root, "overlays", "neural.ttsn");
-  if (fs.existsSync(neuralPath)) {
-    const neuralBytes = fs.readFileSync(neuralPath);
+  for (const [file, limit] of [["neural.ttsn", 5_000_000]]) {
+    const neuralBytes = fs.readFileSync(path.join(root, "overlays", file));
     assert.equal(neuralBytes.readUInt32LE(4), 4);
-    assert.ok(neuralBytes.length < 10_000_000, "full overlay fits in 10 MB");
+    assert.ok(neuralBytes.length < limit, `${file} must fit in ${limit / 1e6} MB including sound effects`);
+    const bank = neuralBytes.readUInt32LE(84);
+    assert.equal(neuralBytes.readUInt32LE(bank), 141);
+
+    ovVoice.configure("male");
     assert.equal(ovVoice.loadOverlay(neuralBytes), "any");
     assert.equal(ovVoice.hasOverlay(), true);
     assert.throws(() => ovVoice.loadOverlay(neuralBytes.subarray(0, -1)), /TTSN|overlay/);
     assert.equal(ovVoice.hasOverlay(), true, "failed upload must leave the previous model usable");
+    // Check the audible pitch as well as the animation track. Changing the
+    // pitch alone must keep the word boundaries and playback rate intact.
+    const originalVoice = ovVoice.settings;
+    for (const gender of ["male", "female"]) {
+      ovVoice.configure(gender);
+      const { pitchHz } = ovVoice.settings;
+      const plain = ovVoice.speak("One.");
+      ovVoice.configure({ pitchHz: pitchHz * 2 ** (2 / 12) });
+      const raised = ovVoice.speak("One.");
+      assert.deepEqual(raised.words, plain.words);
+      assert.equal(raised.samples.length, plain.samples.length);
+      for (const estimate of [medianPitch, voicedMedianF0]) {
+        const shift = 12 * Math.log2(estimate(raised) / estimate(plain));
+        assert.ok(Math.abs(shift - 2) < 0.75, `${gender} ${estimate.name} shifted by ${shift} semitones`);
+      }
+
+      // Shape the neural voice at a non-default pitch. A change in the
+      // displayed formants alone would leave the samples identical.
+      const preset = ovVoice.settings;
+      const line = "The moon is bright tonight.";
+      const natural = ovVoice.speak(line);
+      // Compare F0 at every frame. The energy-based voicing threshold can
+      // include different frames after the vowel spectrum changes.
+      const pitchTrack = s => s.acoustics.filter((_, i) =>
+        i % s.acousticFields.length === s.acousticFields.indexOf("f0"));
+      const checkTract = (settings) => {
+        ovVoice.configure(settings);
+        const changed = ovVoice.speak(line);
+        assert.notDeepEqual(changed.samples, natural.samples);
+        assert.deepEqual(changed.words, natural.words);
+        assert.deepEqual(changed.phones, natural.phones);
+        assert.equal(changed.samples.length, natural.samples.length);
+        assert.deepEqual(pitchTrack(changed), pitchTrack(natural));
+      };
+      checkTract({ tractLengthCm: preset.tractLengthCm * 0.90 });
+      for (let i = 0; i < 5; i++) {
+        const formants = preset.formants.slice();
+        formants[i] = 0.90;
+        checkTract({ tractLengthCm: preset.tractLengthCm, formants });
+      }
+      checkTract({ formants: preset.formants, vowels: { UW: [1, 1.14, 1] } });
+      assert.deepEqual(ovVoice.speak("One.").samples, raised.samples, "only UW was changed");
+      ovVoice.configure({ vowels: { UW: [1, 1, 1] } });
+      assert.deepEqual(ovVoice.speak(line).samples, natural.samples);
+    }
+    ovVoice.configure(originalVoice);
     const nm = ovVoice.speak("Hello there! Isn't this much more natural?");
     assert.ok(nm.samples.length > 24000, `neural male duration too short: ${nm.duration}`);
     assert.ok(nm.samples.every((v) => Number.isFinite(v) && Math.abs(v) <= 1));
@@ -501,14 +723,18 @@ maleBase.free();
     assert.deepEqual(ovVoice.speak(sentence).samples, regular.samples);
 
     // The speech-only export ends at the bank offset with a zero count.
-    const bank = neuralBytes.readUInt32LE(84);
-    assert.equal(neuralBytes.readUInt32LE(bank), 141);
     const speechOnly = Buffer.from(neuralBytes.subarray(0, bank + 4));
-    assert.ok(speechOnly.length < 9.1 * 1024 * 1024, "speech-only overlay fits in 9.1 MiB");
+    assert.ok(speechOnly.length < 4.6 * 1024 * 1024, "speech-only overlay fits in 4.6 MiB");
     speechOnly.writeUInt32LE(0, bank);
     assert.equal(ovVoice.loadOverlay(speechOnly), "any");
     assert.deepEqual(ovVoice.speak(sentence).samples, regular.samples, "same speech without the bank");
     assert.ok(ovVoice.sound("laugh").samples.length > 10000, "DSP sound fallback");
+    // Switching directly to a physical filter must release the neural renderer.
+    assert.equal(ovVoice.loadOverlay(fs.readFileSync(path.join(root, "overlays", "tract.ttso"))), "any");
+    ovVoice.setOverlayStrength(0);
+    const fallback = new TTS(ovVoice.settings);
+    assert.deepEqual(ovVoice.speak(sentence).samples, fallback.speak(sentence).samples);
+    fallback.free();
     ovVoice.clearOverlay();
     assert.equal(ovVoice.hasOverlay(), false);
   }

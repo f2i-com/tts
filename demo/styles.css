@@ -12,14 +12,14 @@
 :root {
   color-scheme: light;
 
-  --font-ui: Bahnschrift, "Avenir Next", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", "Noto Sans", sans-serif;
-  --font-head: Bahnschrift, "DIN Alternate", "Avenir Next", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+  --font-head: "Segoe UI Variable Display", var(--font-ui);
   --font-text: "Charis SIL", "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", P052, "URW Palladio L", Georgia, serif;
   --font-ipa: "Charis SIL", "Doulos SIL", "Gentium Plus", Cambria, "Palatino Linotype", "Times New Roman", "DejaVu Serif", serif;
   --font-code: ui-monospace, "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
 
-  --bg: #e7ebee;
-  --surface: #fbfcfd;
+  --bg: #f1f3f6;
+  --surface: #fff;
   --field: #ffffff;
   --inset: #eff2f5;
   --line: #d7dee4;
@@ -48,9 +48,9 @@
   --gold: #f2b84b;
   --ice: #bfe3f5;
 
-  --r-surface: 10px;
-  --r-plate: 6px;
-  --r-ctl: 6px;
+  --r-surface: 16px;
+  --r-plate: 10px;
+  --r-ctl: 8px;
 }
 
 :root[data-theme="dark"] {
@@ -172,7 +172,7 @@ code {
 
 .brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: 4px 18px;
   min-width: 0;
@@ -201,15 +201,27 @@ code {
   stroke-linejoin: round;
 }
 
-.tagline {
-  font: 15.5px/1.4 var(--font-text);
+.studio-title {
+  font: 500 16px/1.25 var(--font-ui);
+  border-left: 1px solid var(--line-strong);
+  padding-left: 16px;
   color: var(--ink-2);
-  max-width: 64ch;
 }
 
-/* Each sentence keeps to its own line while there is room for it. */
-.tagline span {
-  display: inline-block;
+.local-indicator {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  gap: 8px;
+}
+
+.local-indicator::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #21a37c;
+  box-shadow: 0 0 0 4px #21a37c19;
 }
 
 .topbar-right {
@@ -234,6 +246,7 @@ code {
 
 .surface {
   min-width: 0;
+  box-shadow: 0 3px 10px #16263d06;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--r-surface);
@@ -559,7 +572,7 @@ label.check input:checked::before {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  flex: 1 1 380px;
+  flex: 1 1 100%;
   min-width: 0;
 }
 
@@ -582,9 +595,8 @@ label.check input:checked::before {
   background: transparent;
   color: var(--ink-2);
   font-size: 13px;
-  text-decoration: underline;
-  text-decoration-color: var(--line-strong);
-  text-underline-offset: 4px;
+  border-radius: 6px;
+  background: var(--inset);
 }
 
 .chip:hover:not(:disabled) {
@@ -596,11 +608,12 @@ label.check input:checked::before {
 .chip.active,
 .chip.active:hover:not(:disabled) {
   color: var(--live);
-  text-decoration-color: var(--live);
+  background: var(--live-soft);
+  font-weight: 600;
 }
 
 textarea#text {
-  min-height: 136px;
+  min-height: 104px;
   padding: 14px 16px;
   font: 19px/1.52 var(--font-text);
 }
@@ -612,6 +625,10 @@ textarea#text {
   align-items: center;
   gap: 5px;
   margin-bottom: 10px;
+}
+
+#characterTags {
+  display: contents;
 }
 
 .dir-label {
@@ -1309,6 +1326,101 @@ kbd {
   background: var(--live);
 }
 
+#tractCards {
+  gap: 7px;
+  margin: 12px 0 16px;
+}
+
+#tractCards button {
+  gap: 2px;
+  background: var(--field);
+}
+
+#tractCards .vc-name {
+  font-size: 16px;
+}
+
+#tractCards .vc-meta {
+  justify-content: space-between;
+}
+
+#tractCards .vc-pitch {
+  margin-top: 0;
+}
+
+#tractCards button:hover {
+  border-color: var(--live);
+}
+
+#tractCards .active {
+  background: var(--live-soft);
+  border-color: var(--live);
+  box-shadow: inset 0 0 0 0.5px var(--live);
+}
+
+#tractCards .active .vc-name,
+#strengthValue,
+#bypassBtn[aria-pressed="true"] {
+  color: var(--live);
+}
+
+.model-row, #strengthWrap, .sound-target {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.model-row select, .sound-target select {
+  flex: 1;
+  min-width: 0;
+  max-width: 65%;
+}
+
+#strengthWrap {
+  margin-top: 12px;
+  gap: 20px;
+}
+
+#strengthWrap label {
+  flex: 1;
+}
+
+#strengthWrap input {
+  --ink: var(--live);
+}
+
+#strengthWrap input:disabled {
+  opacity: .45;
+}
+
+.library {
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.library summary {
+  width: fit-content;
+  color: var(--ink-2);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.library[open] summary, .sound-target {
+  margin-bottom: 14px;
+}
+
+.settings .source-strip {
+  padding-top: 0;
+  margin-top: 0;
+  border: 0;
+}
+
+label.slider output, .vc-meta {
+  font-variant-numeric: tabular-nums;
+}
+
 .voice-make {
   display: flex;
   gap: 6px;
@@ -1383,8 +1495,9 @@ kbd {
 }
 
 .tab-btn.active {
-  border-bottom-color: var(--select);
-  color: var(--ink);
+  border-bottom-color: var(--live);
+  color: var(--live);
+  font-weight: 600;
 }
 
 .tab-pane {
@@ -1720,6 +1833,17 @@ input[type="range"].rng:focus-visible::-moz-range-thumb {
   .studio-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  .col-main { display: contents; }
+  .col-main > .section {
+    min-width: 0;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-surface);
+  }
+  .col-main .composer { order: -1; }
+  .col-main > :not(.composer) { order: 1; }
+  .col-side { order: 0; }
 }
 
 @media (max-width: 720px) {
@@ -1756,12 +1880,12 @@ input[type="range"].rng:focus-visible::-moz-range-thumb {
     font-size: 21px;
   }
 
-  .tagline {
-    font-size: 14.5px;
-  }
+  .local-indicator, .perf { display: none; }
+  .studio-title { font-size: 14px; padding-left: 12px; }
+  .brand { gap: 12px; }
 
   textarea#text {
-    min-height: 150px;
+    min-height: 114px;
     padding: 12px 13px;
     font-size: 17.5px;
   }
@@ -1848,7 +1972,14 @@ input[type="range"].rng:focus-visible::-moz-range-thumb {
   }
 }
 
+@media (min-width: 660px) and (max-width: 1080px) {
+  #tractCards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
 @media (max-width: 460px) {
+  .sound-target { flex-wrap: wrap; gap: 6px; }
+  .tabs { gap: 14px; }
+  .tab-btn { font-size: 13px; }
   .slider-grid {
     grid-template-columns: minmax(0, 1fr);
   }

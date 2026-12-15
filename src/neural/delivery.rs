@@ -18,11 +18,20 @@ pub(super) fn balance_accents(samples: &mut [f32], frames: &[MelFrameMeta], fema
         return;
     }
     let center = sum / weight;
-    // Roughly 0.18 and 0.25 dB per semitone near the phrase centre.
-    let amount = if female { 0.50 } else { 0.36 };
+    // The higher voice gains more level as pitch rises. Compensate by
+    // about 0.55 dB per semitone near its centre, 0.18 for the lower voice.
+    let amount = if female { 1.10 } else { 0.36 };
     let mut gain = 1.0;
     for (hop, frame) in samples.chunks_mut(HOP).zip(frames) {
-        let shift = (amount * (1.0 - frame.f0_hz / center)).clamp(-0.14, 0.14);
+        // Stressed vowels tend to lose energy early, especially in the
+        // lower voice. Move a little of the attack toward the release.
+        let sustain = if frame.ph.is_vowel() && frame.stress == 1 {
+            let tilt = if female { 0.11 } else { 0.19 };
+            tilt * (frame.u - 0.5)
+        } else {
+            0.0
+        };
+        let shift = (amount * (1.0 - frame.f0_hz / center) + sustain).clamp(-0.14, 0.14);
         let target = 1.0 + frame.voicing * shift;
         // Smooth the gain across several glottal cycles.
         let next = gain + 0.40 * (target - gain);
@@ -63,9 +72,9 @@ pub(super) fn support_ending(samples: &mut [f32], frames: &[MelFrameMeta]) {
         return;
     }
     let ratio = (power[0] * count[1] as f32 / (power[1] * count[0] as f32)).sqrt();
-    // Keep a natural fall of at least 2.5 dB. Ease the gain in and out
+    // Keep a natural fall of at least 1.9 dB. Ease the gain in and out
     // around the vowel so the trailing fricatives stay soft.
-    let lift = (0.75 * ratio - 1.0).clamp(0.0, 0.258);
+    let lift = (0.80 * ratio - 1.0).clamp(0.0, 0.258);
     if lift > 0.0 {
         let start = (last - 30) * HOP;
         for (j, x) in samples.iter_mut().skip(start).take(38 * HOP).enumerate() {
@@ -81,9 +90,9 @@ pub(super) fn support_ending(samples: &mut [f32], frames: &[MelFrameMeta]) {
 /// Process before measuring lip-sync energy and setting the final gain.
 pub(super) fn finish_chunk(samples: &mut [f32], cfg: &VoiceConfig) {
     let (wet, shelf) = if cfg.gender == crate::Gender::Male {
-        (0.32, 4.3)
+        (0.32, 4.55)
     } else {
-        (0.46, 4.45)
+        (0.46, 4.95)
     };
     let mut room = (cfg.room > 0.0).then(|| Room::new(wet * cfg.room));
     let gain = 10f64.powf((shelf + cfg.brightness) / 20.0) - 1.0;
@@ -201,6 +210,33 @@ mod tests {
             assert_eq!(run(&frames), samples);
             for f in &mut frames {
                 f.voicing = 0.0;
+            }
+            assert!(run(&frames).iter().all(|&x| x == 1.0));
+        }
+    }
+
+    #[test]
+    fn only_stressed_vowels_get_a_later_peak() {
+        for female in [false, true] {
+            let mut frames = [vowel(); 12];
+            for (i, frame) in frames.iter_mut().enumerate() {
+                frame.u = i as f32 / 11.0;
+            }
+            let run = |frames: &[MelFrameMeta]| {
+                let mut samples = vec![1.0; frames.len() * HOP];
+                balance_accents(&mut samples, frames, female);
+                samples
+            };
+            let samples = run(&frames);
+            assert!(samples[3 * HOP] < 1.0 && samples[11 * HOP] > 1.0);
+            assert!(samples.iter().all(|&x| (0.859..=1.141).contains(&x)));
+            for frame in &mut frames {
+                frame.stress = 0;
+            }
+            assert!(run(&frames).iter().all(|&x| x == 1.0));
+            for frame in &mut frames {
+                frame.stress = 1;
+                frame.ph = crate::phone::Ph::M;
             }
             assert!(run(&frames).iter().all(|&x| x == 1.0));
         }

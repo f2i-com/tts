@@ -21,6 +21,7 @@ use std::f32::consts::PI;
 pub(crate) mod delivery;
 mod packed;
 mod prosody;
+mod tract;
 #[cfg(feature = "dev-hooks")]
 mod training;
 
@@ -329,7 +330,7 @@ fn dot1_f32(a: &[f32], b: &[f32]) -> f32 {
 const TILE_ROWS: usize = 2;
 
 #[inline]
-fn dot_tile(w: &[f32], x: &[f32], c: usize, stride: usize) -> [[f32; 4]; TILE_ROWS] {
+pub(crate) fn dot_tile(w: &[f32], x: &[f32], c: usize, stride: usize) -> [[f32; 4]; TILE_ROWS] {
     let mut acc = [[[0.0f32; 4]; 4]; TILE_ROWS];
     let input: [&[[f32; 4]]; 4] = std::array::from_fn(|i| x[i * c..(i + 1) * c].as_chunks::<4>().0);
     let rows: [&[[f32; 4]]; TILE_ROWS] =
@@ -889,6 +890,7 @@ fn silent_rest_frame(t_sec: f64, base_f0: f64) -> Frame {
         t_sec,
         clause_idx: -1,
         micro_f0: 0.0,
+        source_pitch_offset_hz: 0.,
         f0: base_f0,
         f1: s.f1,
         f2: s.f2,
@@ -1055,6 +1057,8 @@ pub struct NeuralVoice {
     dec_blocks: Vec<ConvNeXtBlock>,
     dec_norm: LayerNorm,
     mel_out: LinearLayer,
+    #[cfg(feature = "dev-hooks")]
+    mel_offset: usize,
 
     post_convs: Vec<Conv1dLayer>,
     post_norms: Vec<LayerNorm>,
@@ -1146,6 +1150,8 @@ impl NeuralVoice {
             dec_blocks.push(ConvNeXtBlock::read(&mut r, dim, dim * 2, 7)?);
         }
         let dec_norm = LayerNorm::read(&mut r, dim)?;
+        #[cfg(feature = "dev-hooks")]
+        let mel_offset = r.pos;
         let mel_out = LinearLayer::read(&mut r, n_mels, dim)?;
 
         let mut post_convs = Vec::with_capacity(post_layers);
@@ -1234,6 +1240,8 @@ impl NeuralVoice {
             dec_blocks,
             dec_norm,
             mel_out,
+            #[cfg(feature = "dev-hooks")]
+            mel_offset,
             post_convs,
             post_norms,
             voc_embed,
@@ -1249,7 +1257,11 @@ impl NeuralVoice {
         self.sounds.len()
     }
 
-    fn vocode_mel(&self, mel: &[f32], t_len: usize) -> Vec<f32> {
+    fn vocode_mel(
+        &self, mel: &[f32], t_len: usize, speech: Option<(&[MelFrameMeta], &VoiceConfig)>,
+    ) -> Vec<f32> {
+        #[cfg(feature = "dev-hooks")]
+        training::vocoder(mel);
         let vdim = self.voc_dim;
         let mut row_buf = Vec::with_capacity(vdim * 4);
         let mut buf_a = Vec::new();
@@ -1267,6 +1279,9 @@ impl NeuralVoice {
         spec.resize(t_len * (2 * N_BINS), 0.0);
         self.voc_head.forward(&vh, t_len, &mut spec, &mut row_buf);
         drop(vh);
+        if let Some((frames, cfg)) = speech {
+            tract::shape_spectrum(&mut spec, frames, cfg);
+        }
         istft_1024_center(&spec, t_len)
     }
 
@@ -1366,7 +1381,7 @@ impl NeuralVoice {
             (resample_sound_mel(chosen, nm, clamped_t, bin_shift), clamped_t)
         };
 
-        let mut pcm = self.vocode_mel(&mel, t_out);
+        let mut pcm = self.vocode_mel(&mel, t_out, None);
         if pcm.is_empty() {
             return None;
         }
@@ -1595,7 +1610,7 @@ impl NeuralVoice {
         // Calibrate after phrase shaping. Wider raw female contours reduce
         // the stress correction in female_contour, cancelling much of a
         // range increase applied at the predictor.
-        let range = if spk == 1 { 1.075 } else { 0.95 };
+        let range = if spk == 1 { 1.09 } else { 0.95 };
         let pitch_scale = (cfg.expressiveness as f32 / default_expr * range * (1.0 + 0.35 * laugh)).clamp(0.0, 2.2);
         let speed = (cfg.speed as f32 * (1.0 + 0.04 * laugh + delivery.rate)).clamp(0.45, 2.2);
         let semitone = std::f32::consts::LN_2 / (12.0 * self.spk_f0_std[spk]);
@@ -1606,6 +1621,7 @@ impl NeuralVoice {
         let variation = cfg.variation.clamp(0.0, 1.0) as f32 + laugh;
         let mut accent = 0.0;
         let mut tempo = 0.0;
+        let timing = prosody::rhythm(toks, spk == 1);
         let p_ch = if self.version >= 2 { 3 } else { 2 };
         let e_ch = if self.version >= 2 { 2 } else { 1 };
         let mut durs = Vec::with_capacity(n_len);
@@ -1632,11 +1648,14 @@ impl NeuralVoice {
                 // Preserve the tail used by the vocoder, even at high speed.
                 (predicted / speed).max(6.0)
             } else if tm.ph == Ph::SIL {
-                let tag = tm.punc == ',' && prosody::before_tag(toks, i);
-                let pause = prosody::pause_hops(predicted, tm.punc, cfg.pauses as f32);
-                (if tag { 0.68 * pause } else { pause }) / speed
+                let scale = if tm.punc == ',' {
+                    prosody::comma_scale(toks, i, spk == 1)
+                } else {
+                    1.0
+                };
+                prosody::pause_hops(predicted, tm.punc, scale) * cfg.pauses as f32 / speed
             } else {
-                let rhythm = tm.duration_accent(spk == 1) * pitch_scale;
+                let rhythm = timing[i] * pitch_scale;
                 (predicted * (1.0 + tempo + rhythm) / speed).max(1.0)
             };
             durs.push(hops.round().clamp(0.0, 75.0) as usize);
@@ -1646,10 +1665,14 @@ impl NeuralVoice {
         training::durations(&durs);
         for phone in p_hat.chunks_exact_mut(p_ch) {
             for p in &mut phone[..p_ch - 1] {
-                // Soften unusually deep falls in the lower voice without
-                // compressing the rest of its pitch range.
-                if spk == 0 && *p < -1.12 {
-                    *p += 0.46 * (-1.12 - *p);
+                // Soften unusually deep falls and strained high falsetto peaks in
+                // the lower voice without compressing the rest of its pitch range.
+                if spk == 0 {
+                    if *p < -1.12 {
+                        *p += 0.46 * (-1.12 - *p);
+                    } else if *p > 1.05 {
+                        *p -= 0.50 * (*p - 1.05);
+                    }
                 }
                 *p = (*p + register) * pitch_scale + pitch_shift;
             }
@@ -1736,6 +1759,10 @@ impl NeuralVoice {
             blk.forward_inplace(&mut h_up, t_len, &mut buf_a, &mut buf_b, &mut row_buf);
         }
         self.dec_norm.forward_inplace(&mut h_up, t_len);
+        #[cfg(feature = "dev-hooks")]
+        if training::export_decoder() {
+            training::hidden(self.mel_offset, &h_up);
+        }
         let mut mel = vec![0.0f32; t_len * self.n_mels];
         self.mel_out.forward(&h_up, t_len, &mut mel, &mut row_buf);
 
@@ -1760,7 +1787,7 @@ impl NeuralVoice {
         drop((buf_a, buf_b));
 
         // 6. Vocos-24kHz Vocoder
-        let pcm = self.vocode_mel(&mel, t_len);
+        let pcm = self.vocode_mel(&mel, t_len, Some((&mel_meta, cfg)));
         (pcm, mel_meta)
     }
 
@@ -1774,12 +1801,7 @@ impl NeuralVoice {
         if n_frames == 0 || mel_meta.is_empty() {
             return Vec::new();
         }
-        let female = cfg.gender == Gender::Female;
-        let tract_cm = cfg.tract_length_cm.clamp(12.2, 21.5);
-        let fs = 17.5 / tract_cm;
-        let f1_scale = (1.0 + (fs - 1.0) * if female { 0.88 } else { 0.75 }) * cfg.formants[0];
-        let f2_scale = fs * cfg.formants[1];
-        let f3_scale = (1.0 + (fs - 1.0) * 0.90) * cfg.formants[2];
+        let [f1_scale, f2_scale, f3_scale] = cfg.formant_scales();
         let laugh = cfg.laughter.clamp(0.0, 1.0);
         let base_f0 = cfg.pitch_hz.clamp(55.0, 480.0);
 
@@ -1822,11 +1844,8 @@ impl NeuralVoice {
             } else if let Some(diph) = tables::diph(m.ph) {
                 let sa = tables::spec(diph.a).unwrap_or(&tables::SPEC_AA);
                 let sb = tables::spec(diph.b).unwrap_or(&tables::SPEC_IH);
-                let g = smoothstep64((m.u as f64 - 0.22) / 0.78);
+                let g = crate::frames::diphthong_glide(m.ph, m.u as f64);
                 let mix = |a: f64, b: f64| a + (b - a) * g;
-                f.f1 = (mix(diph.f1a, diph.f1b) * f1_scale).clamp(200.0, 1180.0);
-                f.f2 = (mix(diph.f2a, diph.f2b) * f2_scale).clamp(540.0, 3250.0);
-                f.f3 = (mix(sa.f3, sb.f3) * f3_scale).clamp(1380.0, 4150.0);
                 f.jaw = (mix(sa.jaw, sb.jaw) * (0.76 + 0.34 * rms_norm)).clamp(0.0, 1.0);
                 f.t_h = mix(sa.t_h, sb.t_h);
                 f.t_f = mix(sa.t_f, sb.t_f);
@@ -1868,9 +1887,6 @@ impl NeuralVoice {
                     f.av = if st.voiced { 0.55 * rms_norm } else { 0.0 };
                 }
             } else if let Some(s) = tables::spec(m.ph) {
-                f.f1 = (s.f1 * f1_scale).clamp(200.0, 1180.0);
-                f.f2 = (s.f2 * f2_scale).clamp(540.0, 3250.0);
-                f.f3 = (s.f3 * f3_scale).clamp(1380.0, 4150.0);
                 let jaw_mod = if m.ph.is_vowel() { 0.76 + 0.34 * rms_norm } else { 1.0 };
                 f.jaw = (s.jaw * jaw_mod).clamp(0.0, 1.0);
                 f.t_h = s.t_h;
@@ -1894,6 +1910,9 @@ impl NeuralVoice {
                 f.is_closure = false;
             }
 
+            if let Some(pose) = tract::Pose::at(m) {
+                [f.f1, f.f2, f.f3] = pose.frequencies(cfg);
+            }
             if laugh > 0.05 && m.ph != Ph::SIL {
                 f.lip_s = f.lip_s.max(0.50 * laugh).min(1.0);
                 f.lip_r *= 1.0 - 0.45 * laugh;

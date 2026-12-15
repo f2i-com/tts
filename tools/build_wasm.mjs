@@ -223,6 +223,9 @@ export interface VoiceOptions {
   tone?: number[];
   formants?: number[];
   vowels?: Record<string, number[]>;
+  /** Physical speech only. Each phone or context maps to changes in
+   * duration (%), pitch (cents), level (tenths of a dB) and onset (cents). */
+  articulation?: Record<string, [number, number, number, number]>;
   pauses?: number;
   breaths?: number;
   openQuotient?: number;
@@ -234,6 +237,8 @@ export interface VoiceOptions {
   /** 0..1: vocal fry as a phrase runs out (0 = none, 0.5 = the plain voices' amount, 1 = strong and early). */
   creak?: number;
   air?: number;
+  /** 0..1 mix of the learned physical speech filter. Zero disables it. */
+  tractDetail?: number;
   closure?: number;
 }
 
@@ -419,11 +424,11 @@ export class TTS {
   normalize(text: string): string;
   addWord(word: string, phones: string): void;
   loadDictionary(text: string): number;
-  /** Loads an optional client-CPU overlay binary (\`.ttsn\` neural voice + SFX or \`.ttso\` Bark polish). */
+  /** Loads an optional client-CPU overlay binary (\`.ttsn\` neural voice + SFX or \`.ttso\` speech filter, including the shared tract model). */
   loadOverlay(bytes: Uint8Array | ArrayBuffer): Gender | "any";
-  /** Unloads any loaded voice overlay, returning to pure physical vocal-tract synthesis. */
+  /** Unloads external voice overlays. The physical tractDetail setting remains active. */
   clearOverlay(): void;
-  /** Sets \`.ttso\` Bark polish blend strength (0..1), or null/undefined for the model default. */
+  /** Sets \`.ttso\` filter strength (0..1), or null/undefined for the model default. */
   setOverlayStrength(strength?: number | null): void;
   /** Returns true when any \`.ttsn\` or \`.ttso\` overlay is currently loaded. */
   hasOverlay(): boolean;

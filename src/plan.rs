@@ -1,5 +1,7 @@
 //! Utterance planning: normalized text -> clauses -> words -> stressed phones.
 
+mod cues;
+
 use crate::lexicon::Lexicon;
 use crate::phone::{Ph, Phone};
 use crate::text::normalize;
@@ -342,6 +344,12 @@ const ATE_PAIRS: [&str; 16] = [
 fn past_read(before: &[PlanWord], after: &[(String, Vec<Phone>)]) -> bool {
     let mut back = before.iter().rev().take(4).map(|w| w.text.as_str());
     let prev = back.next().unwrap_or("");
+    // As a standalone reply this idiom acknowledges a completed guess.
+    if prev == "you" && before.len() == 1
+        && matches!(after, [(a, _), (b, _)] if a == "my" && b == "mind")
+    {
+        return true;
+    }
     let mut cue = prev;
     while matches!(cue, "ever" | "never" | "already" | "just" | "really" | "recently" | "also" | "not") {
         cue = back.next().unwrap_or("");
@@ -741,12 +749,14 @@ mod tests {
         for text in [
             "Have you read it?", "Have they ever read it?", "Has anyone read this?",
             "I read it yesterday.", "We read this last night.", "She has never read it.",
+            "You read my mind!",
         ] {
             assert!(arpabet(text).contains("R EH1 D"), "{text}");
         }
         for text in [
             "Can she read?", "Did he read it yesterday?", "Did she just read it?",
             "I'll just read it.", "I read the last page first.",
+            "Can you read my mind?", "You read my mind every day.",
         ] {
             assert!(arpabet(text).contains("R IY1 D"), "{text}");
         }

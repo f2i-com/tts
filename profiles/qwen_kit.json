@@ -1,0 +1,22 @@
+{
+  "gender": "male",
+  "pitchHz": 136,
+  "tractLengthCm": 16.4,
+  "speed": 1.075,
+  "expressiveness": 1.61,
+  "pauses": 0.9,
+  "warmth": 0.49,
+  "breathiness": 0.08,
+  "crispness": 1.14,
+  "chestResonance": 0.45,
+  "openQuotient": 0.62,
+  "closure": 0.8,
+  "pitchCoupling": 0.61,
+  "creak": 0.3,
+  "tractDetail": 0.45,
+  "air": 0.23,
+  "room": 0.35,
+  "formants": [0.99,1.015,1.01,1.045,1.045],
+  "tone": [-0.1,0.4,-0.7,-0.6,-0.8,-1.2,-0.4,0.2,0.2,0.1],
+  "articulation": {"IY":[0,31,2,36],"UW":[1,42,2,27],"AX":[-3,41,4,33],"EY":[-3,16,1,-16],"AY":[1,48,-3,-34],"OW":[0,16,0,-24],"stress":[1,-38,-3,-66],"nuclear":[2,24,1,-18],"final":[-1,14,0,28]}
+}

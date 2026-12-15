@@ -1,0 +1,114 @@
+{
+  "lines": [
+    "Oh, now I know what you mean.",
+    "Do you really have to leave today?",
+    "I could stay here all evening.",
+    "You'll feel so much better tomorrow.",
+    "Where did you find that blue sweater?",
+    "I love the way you say my name.",
+    "Who knew it would be so easy?",
+    "The moon looks huge from here.",
+    "Could you read me one more page?",
+    "Please don't go away just yet.",
+    "That was such a lovely surprise!",
+    "Did you see the light on the water?",
+    "She was singing along with the radio.",
+    "I never knew you played the piano.",
+    "How do you feel about moving away?",
+    "We took the long way home again.",
+    "You sound a little sleepy today.",
+    "Oh, that feels so good!",
+    "Could we stay a few more days?",
+    "The whole room went quiet.",
+    "Are you sure you know the way?",
+    "I can see why you love it here.",
+    "He's been waiting all morning.",
+    "Was that you on the phone earlier?",
+    "I'll meet you by the old oak tree.",
+    "It still feels like a dream.",
+    "Would you like to try mine?",
+    "I thought we had all day.",
+    "You should see the view from here!",
+    "The sea was almost completely still.",
+    "When do you think she'll be ready?",
+    "Come over here and look at this.",
+    "I knew you'd change your mind.",
+    "Did you leave the window open again?",
+    "She gave me a warm smile.",
+    "That's the nicest thing I've heard today.",
+    "Can you hear me a little better now?",
+    "I haven't seen you in ages!",
+    "We were nearly there when it started.",
+    "He really does sound like his father.",
+    "Do you remember our first day here?",
+    "I could listen to that all night.",
+    "What a beautiful morning for a walk!",
+    "I don't even know where to begin.",
+    "You'll have to tell me all about it.",
+    "Our new neighbors seem really nice.",
+    "We can leave whenever you're ready.",
+    "How long were you on the road?",
+    "It was so quiet after everyone left.",
+    "I'd love a bowl of warm soup.",
+    "There's a little place I know nearby.",
+    "She sounds happier than she used to.",
+    "Why didn't you tell me sooner?",
+    "I'm so glad you called tonight.",
+    "The rain is easing off at last.",
+    "Do we need to leave so early?",
+    "There goes the last train home.",
+    "You look more relaxed already.",
+    "Could we go back there in June?",
+    "I hope you know how much that means."
+  ],
+  "voices": {
+    "ryan": {
+      "gender": "male",
+      "speaker": "ryan",
+      "style": "Friendly and lively, with a confident resonant mid-pitched voice",
+      "instruct": "Speak clear, fluent American English. Friendly and lively, with a confident resonant mid-pitched voice. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "aiden": {
+      "gender": "male",
+      "speaker": "aiden",
+      "style": "Warm and soft, reflective, relaxed low register with a little airy texture",
+      "instruct": "Speak clear, fluent American English. Warm and soft, reflective, relaxed low register with a little airy texture. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "serena": {
+      "gender": "female",
+      "speaker": "serena",
+      "style": "Gentle and reassuring, soft, flowing and relaxed with a light breathy tone",
+      "instruct": "Speak clear, fluent American English. Gentle and reassuring, soft, flowing and relaxed with a light breathy tone. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "vivian": {
+      "gender": "female",
+      "speaker": "vivian",
+      "style": "Bright and energetic, smiling and expressive with crisp consonants",
+      "instruct": "Speak clear, fluent American English. Bright and energetic, smiling and expressive with crisp consonants. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "dylan": {
+      "gender": "male",
+      "speaker": "dylan",
+      "style": "Bright and quick, youthful energy, buoyant, curious and expressive",
+      "instruct": "Speak clear, fluent American English. Bright and quick, youthful energy, buoyant, curious and expressive. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "uncle_fu": {
+      "gender": "male",
+      "speaker": "uncle_fu",
+      "style": "Mature and measured, a deep rich baritone with a subtle grain",
+      "instruct": "Speak clear, fluent American English. Mature and measured, a deep rich baritone with a subtle grain. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "ono_anna": {
+      "gender": "female",
+      "speaker": "ono_anna",
+      "style": "Light and playful, a higher clear ringing tone with subtle melodic movement",
+      "instruct": "Speak clear, fluent American English. Light and playful, a higher clear ringing tone with subtle melodic movement. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    },
+    "sohee": {
+      "gender": "female",
+      "speaker": "sohee",
+      "style": "Mature and composed, lower register with a rich dark rounded tone",
+      "instruct": "Speak clear, fluent American English. Mature and composed, lower register with a rich dark rounded tone. Talk naturally to a close friend. Let the important words stand out, with smooth connected vowels, subtle pitch changes and a relaxed pace. One clean spoken line."
+    }
+  }
+}
