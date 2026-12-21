@@ -31,7 +31,7 @@ fs.mkdirSync(path.join(distDir, "profiles"), { recursive: true });
 fs.mkdirSync(path.join(distDir, "overlays"), { recursive: true });
 
 // 1. Copy WebAssembly engine + ES module loader + TypeScript types to root of dist/
-for (const file of ["tts.wasm", "tts.js", "tts.d.ts", "studio.js"]) {
+for (const file of ["tts.wasm", "tts.js", "tts.d.ts", "webgpu.mjs", "webgpu.d.mts", "studio.js"]) {
   fs.copyFileSync(path.join(pkgDir, file), path.join(distDir, file));
 }
 
@@ -63,6 +63,7 @@ fs.copyFileSync(path.join(demoDir, "styles.css"), path.join(distDir, "styles.css
 const appSrc = fs.readFileSync(path.join(demoDir, "app.js"), "utf8");
 const distApp = appSrc
   .replace('from "../pkg/tts.js"', `from "${asset("tts.js")}"`)
+  .replace('"../pkg/webgpu.mjs"', `"${asset("webgpu.mjs")}"`)
   .replace(/^  await init\(\);/m, `  await init(new URL("${asset("tts.wasm")}", import.meta.url));`)
   .replace("../profiles/${id}.json", "./profiles/${id}.json?v=" + revision(profiles))
   .replace("`../overlays/${gender}.ttso`", "`./overlays/${gender}.ttso`")
@@ -90,6 +91,10 @@ fs.writeFileSync(
   Cache-Control: public, max-age=3600
 
 /tts.js
+  Content-Type: text/javascript; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/webgpu.mjs
   Content-Type: text/javascript; charset=utf-8
   Access-Control-Allow-Origin: *
 

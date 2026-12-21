@@ -193,6 +193,8 @@ function bindTTS(w) {
 
   class TTS {
     #handle;
+    #renderer;
+    #revision = 0;
 
     constructor(options) {
       let ptr = 0;
@@ -361,6 +363,32 @@ function bindTTS(w) {
       const [ptr, len] = writeUtf8(String(text));
       if (w.tts_speak(h, ptr, len) < 0) throw new Error(readJsonText());
       return buildSpeechObject();
+    }
+
+    /** Attach the optional webgpu.mjs module after loading a TTSN model. */
+    async enableWebGPU(module, options) {
+      const handle = this.#checkHandle();
+      this.disableWebGPU();
+      const revision = this.#revision;
+      const renderer = await module.createSpeechRenderer(w, handle, buildSpeechObject, options);
+      if (revision === this.#revision) this.#renderer = renderer;
+      else await renderer.dispose();
+      return this.backend;
+    }
+
+    disableWebGPU() {
+      this.#revision++;
+      this.#renderer?.dispose();
+      this.#renderer = undefined;
+    }
+
+    get backend() {
+      return this.#renderer?.backend ?? "cpu";
+    }
+
+    async speakAsync(text) {
+      if (this.backend !== "webgpu" || this.settings.whisper) return this.speak(text);
+      return this.#renderer.speak(String(text));
     }
 
     speakWav(text) {
@@ -574,6 +602,7 @@ function bindTTS(w) {
       new Uint8Array(w.memory.buffer, ptr, arr.length).set(arr);
       const res = w.tts_load_overlay(h, ptr, arr.length);
       if (res < 0) throw new Error(readJsonText());
+      this.disableWebGPU();
       return res === 0 ? "male" : res === 1 ? "female" : "any";
     }
 
@@ -581,6 +610,7 @@ function bindTTS(w) {
     clearOverlay() {
       const h = this.#checkHandle();
       if (w.tts_clear_overlay(h) < 0) throw new Error(readJsonText());
+      this.disableWebGPU();
     }
 
     /** Sets the `.ttso` overlay blend strength (`0..1`), or `null`/`undefined` for the model's default. */
@@ -599,6 +629,7 @@ function bindTTS(w) {
 
     free() {
       if (this.#handle) {
+        this.disableWebGPU();
         if (instRegistry) instRegistry.unregister(this);
         w.tts_drop(this.#handle);
         this.#handle = 0;

@@ -36,6 +36,7 @@ jobs:
           node tools/build_tract_demo.mjs --model
           python3 tools/pack_neural.py --speech-only overlays/neural.ttsn pkg/neural-speech.ttsn
           node tests/smoke.mjs
+          node tests/webgpu.mjs
           (cd dist && zip -r ../tts-demo-site.zip .)
 
       - name: Publish GitHub Release
@@ -44,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts tts-demo-site.zip"
+          ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts pkg/webgpu.mjs pkg/webgpu.d.mts tts-demo-site.zip"
           ASSETS="$ASSETS overlays/neural.ttsn pkg/neural-speech.ttsn pkg/neural.html"
           ASSETS="$ASSETS pkg/tract.html pkg/tract-plus.html"
           ASSETS="$ASSETS demo/audio/The-Last-Train-Neural.mp3 demo/audio/Neural-Phrase-Join.mp3 demo/audio/Neural-Rhythm-comparison.mp3"

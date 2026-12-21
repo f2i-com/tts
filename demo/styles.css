@@ -1381,6 +1381,8 @@ kbd {
   font-size: 13px;
 }
 
+#speechCompute { margin-top: 9px; }
+
 .model-row select, .sound-target select {
   flex: 1;
   min-width: 0;

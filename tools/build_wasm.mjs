@@ -161,6 +161,10 @@ export class TTS {
   get sampleRate() { return this.#inner.sampleRate; }
 
   speak(text) { return this.#inner.speak(text); }
+  enableWebGPU(module, options) { return this.#inner.enableWebGPU(module, options); }
+  disableWebGPU() { return this.#inner.disableWebGPU(); }
+  get backend() { return this.#inner.backend; }
+  speakAsync(text) { return this.#inner.speakAsync(text); }
   speakWav(text) { return this.#inner.speakWav(text); }
   speakScript(script) { return this.#inner.speakScript(script); }
   speakScriptWav(script) { return this.#inner.speakScriptWav(script); }
@@ -411,6 +415,10 @@ export class TTS {
   readonly sampleRate: number;
 
   speak(text: string): Speech;
+  enableWebGPU(module: typeof import("./webgpu.mjs"), options?: import("./webgpu.mjs").GPUOptions): Promise<"cpu" | "webgpu">;
+  disableWebGPU(): void;
+  readonly backend: "cpu" | "webgpu";
+  speakAsync(text: string): Promise<Speech>;
   speakWav(text: string): Uint8Array;
   speakScript(script: string | ScriptCueInput[]): Speech;
   speakScriptWav(script: string | ScriptCueInput[]): Uint8Array;
@@ -451,6 +459,9 @@ export default function init(moduleOrPath?: RequestInfo | URL | Response | Buffe
 export const loadTTS: typeof init;
 `;
 
+for (const file of ["webgpu.mjs", "webgpu.d.mts"]) {
+  fs.copyFileSync(path.join(root, "src", file), path.join(pkgDir, file));
+}
 fs.writeFileSync(path.join(pkgDir, "tts.js"), esmLoader);
 fs.writeFileSync(path.join(pkgDir, "tts.d.ts"), dts);
 fs.writeFileSync(
@@ -467,7 +478,7 @@ fs.writeFileSync(
       repository: { type: "git", url: "https://github.com/f2i-com/tts.git" },
       main: "tts.js",
       types: "tts.d.ts",
-      files: ["tts.wasm", "tts.js", "tts.d.ts"],
+      files: ["tts.wasm", "tts.js", "tts.d.ts", "webgpu.mjs", "webgpu.d.mts"],
     },
     null,
     2

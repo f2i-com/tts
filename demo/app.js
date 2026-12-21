@@ -811,6 +811,7 @@ function setStudioMode(mode) {
   if (studioMode === "speech") savedSpeechText = $("text").value;
   else if (studioMode === "script") savedScriptText = $("text").value;
 
+  stopPlayback();
   studioMode = mode;
   updateModel();
   $("modeSpeechBtn").classList.toggle("active", mode === "speech");
@@ -1016,6 +1017,7 @@ function syncDesigner() {
   const active = studioMode !== "sing" && $("overlaySelect").value === "neural" && voice.hasOverlay();
   const settings = voice.settings;
   const neural = active && !settings.whisper;
+  updateDeviceBadge();
   $("neuralControls").hidden = !active;
   $("neuralTags").hidden = !active;
   $("neuralControlHint").hidden = !neural;
@@ -1039,10 +1041,58 @@ function syncDesigner() {
   }
 }
 
+let deviceRequest = 0;
+let checkingGPU = false;
+let fallbackReason = "";
+
+function updateDeviceBadge() {
+  const speech = studioMode === "speech" && !isScript() && !voice.settings.whisper
+    && $("overlaySelect").value === "neural" && voice.hasOverlay();
+  const accelerated = speech && voice.backend === "webgpu";
+  const device = accelerated ? "Local WebGPU" : "Local CPU";
+  if ($("deviceBadge").textContent !== device) $("deviceBadge").textContent = device;
+  $("speechCompute").hidden = !speech;
+  $("deviceNote").textContent = checkingGPU ? "Checking this device…"
+    : accelerated ? "WebGPU renders neural speech. Dialogue and songs use the CPU."
+    : $("speechDevice").value === "cpu" ? "The GPU stays free for other apps."
+    : "Using the CPU because WebGPU is unavailable.";
+  $("deviceNote").title = fallbackReason;
+}
+
+async function configureCompute() {
+  const request = ++deviceRequest;
+  fallbackReason = "";
+  voice.disableWebGPU();
+  checkingGPU = $("speechDevice").value === "auto" && !!navigator.gpu;
+  updateDeviceBadge();
+  if (!checkingGPU) return;
+  try {
+    const module = globalThis.studioAssets?.webgpu ?? await import("../pkg/webgpu.mjs");
+    if (request !== deviceRequest) return;
+    await voice.enableWebGPU(module, {
+      onFallback(reason) {
+        if (request !== deviceRequest) return;
+        fallbackReason = reason;
+        updateDeviceBadge();
+      },
+    });
+  } catch (err) {
+    // A missing optional script must never prevent the CPU Studio from loading.
+    if (request === deviceRequest) fallbackReason = err.message;
+  } finally {
+    if (request === deviceRequest) {
+      checkingGPU = false;
+      updateDeviceBadge();
+    }
+  }
+}
+
 const overlayCache = {};
 let overlayRequest = 0;
 async function loadOverlay() {
   const request = ++overlayRequest;
+  ++deviceRequest;
+  checkingGPU = false;
   const mode = $("overlaySelect").value;
   const neural = NEURAL_MODELS[mode];
   stopPlayback(true);
@@ -1073,6 +1123,8 @@ async function loadOverlay() {
       overlayCache[mode] ??= await (globalThis.studioAssets?.neural?.() ?? bytes(neural.url));
       if (request !== overlayRequest) return;
       voice.loadOverlay(overlayCache[mode]);
+      await configureCompute();
+      if (request !== overlayRequest) return;
     }
     if (lastSpeech) $("status").textContent = readyText();
     updateModel();
@@ -1154,6 +1206,7 @@ function syncControls(cardId) {
 // Live text normalization + IPA / ARPAbet preview
 function updateLivePhonetics() {
   if (!voice) return;
+  updateDeviceBadge();
   if (studioMode === "sing") {
     const lyr = singSubView === "solo" ? $("soloLyricsInput").value : $("chorusLyricsInput").value;
     const activeCount = chorusPartsState.filter((p) => p.active).length;
@@ -3090,7 +3143,10 @@ function setupVowelCanvasInteraction() {
 // ============================================================================
 // Synthesis, Playback, Scrubbing & Fold Comparison
 // ============================================================================
+// A stopped or superseded render can still be awaiting GPU readback.
+let renderRequest = 0;
 function stopPlayback(clearCompare = true) {
+  ++renderRequest;
   if (clearCompare) compareQueue = null;
   if (sourceNode) {
     sourceNode.onended = null;
@@ -3109,13 +3165,20 @@ function stopPlayback(clearCompare = true) {
   }
 }
 
-function previewShortPhrase(phrase) {
+async function previewShortPhrase(phrase) {
   stopPlayback(true);
   clearStickySegment();
   audioCtx ??= new AudioContext();
   audioCtx.resume();
-  const sp = voice.speak(phrase);
-  if (!sp.samples.length) return;
+  const request = renderRequest;
+  let sp;
+  try {
+    sp = await voice.speakAsync(phrase);
+  } catch (err) {
+    if (request === renderRequest) $("status").textContent = err.message;
+    return;
+  }
+  if (request !== renderRequest || !sp.samples.length) return;
   lastSpeech = sp;
   buildAcousticCache(sp);
   playBufferFrom(sp, 0);
@@ -3262,7 +3325,8 @@ function playBufferFrom(speech, offsetSec = 0) {
   };
 }
 
-function synthesizeCurrentText(labelPrefix = "") {
+async function synthesizeCurrentText(labelPrefix = "") {
+  const request = renderRequest;
   const t0 = performance.now();
   let speech;
   try {
@@ -3271,10 +3335,15 @@ function synthesizeCurrentText(labelPrefix = "") {
     } else if (isScript()) {
       speech = voice.speakScript($("text").value);
     } else {
-      speech = voice.speak($("text").value);
+      $("stop").disabled = false;
+      speech = await voice.speakAsync($("text").value);
+      if (request !== renderRequest) return null;
+      $("stop").disabled = true;
     }
   } catch (err) {
-    $("status").textContent = `The ${studioMode === "sing" ? "score" : "script"} could not be read: ${err.message || err}`;
+    if (request !== renderRequest) return null;
+    $("stop").disabled = true;
+    $("status").textContent = `Could not render this ${studioMode === "sing" ? "score" : "text"}. ${err.message || err}`;
     return null;
   }
   const ms = Math.max(0.2, performance.now() - t0);
@@ -3321,15 +3390,17 @@ function synthesizeCurrentText(labelPrefix = "") {
   return speech;
 }
 
-function speak(offsetSec = 0) {
+async function speak(offsetSec = 0) {
   if ($("speak").disabled) return;
   clearTimeout(autoSpeakTimer);
   stopPlayback(true);
-  const speech = synthesizeCurrentText();
+  audioCtx ??= new AudioContext();
+  audioCtx.resume();
+  const speech = await synthesizeCurrentText();
   if (speech) playBufferFrom(speech, offsetSec);
 }
 
-function runFoldComparison() {
+async function runFoldComparison() {
   if (studioMode === "speech" && NEURAL_MODELS[$("overlaySelect").value] && voice.hasOverlay()) {
     $("status").textContent = "Choose a vocal tract or Bark polish option to compare vocal fold sources in speech.";
     return;
@@ -3349,12 +3420,12 @@ function runFoldComparison() {
       for (const [name, settings] of Object.entries(named)) voice.registerVoice(name, settings);
     }
   }
-  const spEq = render(false, "Equation pulse, 1 of 2 · ");
+  const spEq = await render(false, "Equation pulse, 1 of 2 · ");
   if (!spEq) return;
 
   compareQueue = [
-    () => {
-      const spFolds = render(true, "Simulated folds, 2 of 2 · ");
+    async () => {
+      const spFolds = await render(true, "Simulated folds, 2 of 2 · ");
       compareQueue = [
         () => {
           stopPlayback();
@@ -3518,7 +3589,7 @@ async function main() {
   };
 
   // Pre-render visual plot of default greeting without playing audio yet
-  const initialSpeech = voice.speak($("text").value);
+  const initialSpeech = await voice.speakAsync($("text").value);
   if (initialSpeech.samples.length > 0) {
     lastSpeech = initialSpeech;
     $("download").disabled = false;
@@ -3639,6 +3710,11 @@ async function main() {
   // Transport controls
   $("speak").onclick = () => speak(0);
   $("stop").onclick = () => stopPlayback(true);
+  $("speechDevice").onchange = async () => {
+    stopPlayback();
+    await configureCompute();
+    scheduleAutoSpeak();
+  };
   $("overlaySelect").onchange = async () => {
     bypassed = false;
     await loadOverlay();
@@ -3849,9 +3925,9 @@ async function main() {
   };
 
   // WAV download & JSON profiles
-  $("download").onclick = () => {
+  $("download").onclick = async () => {
     stopPlayback(true);
-    const speech = synthesizeCurrentText();
+    const speech = await synthesizeCurrentText();
     if (!speech) return;
     const wavBytes = encodeWav(speech.samples, speech.sampleRate);
     const url = URL.createObjectURL(new Blob([wavBytes], { type: "audio/wav" }));

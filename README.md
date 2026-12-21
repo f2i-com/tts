@@ -2,7 +2,7 @@
 
 **TTS** ([tts.computer](https://tts.computer)) is a human voice and singing synthesizer written in pure Rust and compiled to a **single self-contained WebAssembly file (`tts.wasm`)**.
 
-TTS turns English text, dialogue scripts, or notes and lyrics into 24 kHz audio. [Voice Studio](https://tts.computer/) opens with Ryan using [neural speech](overlays/neural.ttsn). [Design your own characters](#design-a-neural-character) with a shared model under 5 MB including 141 vocal effects. You can also open the [trained vocal tract](https://tts.computer/?model=tract) directly. Both modes run locally on CPU.
+TTS turns English text, dialogue scripts, or notes and lyrics into 24 kHz audio. [Voice Studio](https://tts.computer/) opens with Ryan using [neural speech](overlays/neural.ttsn). [Design your own characters](#design-a-neural-character) with a shared model under 5 MB including 141 vocal effects. You can also open the [trained vocal tract](https://tts.computer/?model=tract) directly. Both run locally. The neural speech renderer can use [WebGPU with automatic CPU fallback](#webgpu-neural-speech).
 
 - **Single-file self-contained `tts.wasm`** (~2.24 MB raw, ~850 KB gzipped) — **0 external WASM imports**, with the complete JavaScript `TTS` SDK baked directly inside `tts.wasm` itself (grab it from [GitHub Releases](https://github.com/f2i-com/tts/releases))
 - **Studio default neural overlay (`4.74 MiB`)** covering both male and female voices plus 141 vocal sound effects ([details](#optional-neural-voice--sfx-overlay-neuralttsn)), or **4.30 MiB** speech-only (`neural-speech.ttsn`). The 185 KB Bark polish overlays (`male.ttso` / `female.ttso`) and 3.57 MB Qwen physical tract overlay (`tract.ttso`) are also available for physical speech.
@@ -11,6 +11,57 @@ TTS turns English text, dialogue scripts, or notes and lyrics into 24 kHz audio.
 - **Multi-voice scripted dialogue & singing** (`voice.speakScript()`, `voice.sing()`, `voice.singChorus()`) — inline speed, pitch, emotion styles, whispers, breaths, solo melodies, and 4-part harmonies
 - **53 vocal sounds, ten of them kinds of laughter** (`[laugh]`, `[giggle]`, `[sigh]`, `[gasp]`, `[cough]`, `[hmm]`, `[uh-huh]`, `[shh]`, `[whistle]` …, or `voice.sound("laugh")`) — performed physically by the vocal tract by default, or rendered through **141 voice-matched neural SFX blueprints** when `neural.ttsn` is loaded; each for as long as you ask (`[laugh=3s]`), and a voice can laugh *while* it speaks (`[laughing]`, or the `laughter` setting)
 - **200 Hz lip-sync visemes, F0–F3 acoustics, and word/phoneme timings** included with every utterance — locked 1:1 to exact neural token durations and real SFX audio energy when `neural.ttsn` is loaded
+
+## WebGPU neural speech
+
+In Voice Studio, choose **Speech → Neural**. The **Neural speech** selector defaults to **Auto**. The device label shows **Local WebGPU** or **Local CPU**. Choose **CPU only** to release the GPU. Try this locally with `npm run build` followed by `npm run demo`. For hosted pages, browsers require a secure context such as HTTPS or localhost.
+
+WebGPU runs the acoustic decoder, PostNet and Vocos neural vocoder for plain speech. The CPU still handles pronunciation, phoneme encoding, pitch and duration, the inverse FFT, finishing and timing. Scripts, singing, whispers, sound effects and physical voices use the existing CPU path. The synchronous JavaScript APIs and native Rust APIs continue to work without WebGPU.
+
+Use the optional [`webgpu.mjs`](src/webgpu.mjs) module with the matching `tts.wasm` and either neural overlay. It needs no extra model, network calls or browser dependencies. The standalone helper defaults to Serena and returns 24 kHz mono, 16-bit WAV bytes.
+
+```js
+import { createSynthesizer } from "./webgpu.mjs";
+
+const bytes = async path => {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(path + " could not be loaded");
+  return response.arrayBuffer();
+};
+const synth = await createSynthesizer(
+  await bytes("./tts.wasm"),
+  await bytes("./overlays/neural.ttsn"),
+  { voice: "female", onFallback: reason => console.info(reason) }
+);
+try {
+  const wav = await synth.speakWav("Would you like a window seat?");
+  console.log(synth.backend, wav.byteLength, synth.fallbackReason);
+} finally {
+  await synth.dispose();
+}
+```
+
+For the SDK's word timings, lip sync, dictionary and voice settings, use `speakAsync` after loading the neural overlay. Re-enable WebGPU if you replace the overlay.
+
+```js
+import init, { TTS } from "./tts.js";
+import * as webgpu from "./webgpu.mjs";
+
+await init();
+const voice = new TTS("male");
+voice.loadOverlay(await (await fetch("./overlays/neural.ttsn")).arrayBuffer());
+await voice.enableWebGPU(webgpu);
+const { samples, words, visemes } = await voice.speakAsync("The lake is quiet.");
+console.log(voice.backend, samples.length, words, visemes.length);
+voice.disableWebGPU();
+voice.free();
+```
+
+Pass `{ gpu: null }` to force CPU. In Node, pass a GPU object through the same option, for example `{ gpu: create([]) }` with `create` from the optional `webgpu` package. Missing, denied or software adapters, failed setup and device loss switch the renderer to CPU. A failed GPU phrase causes a fresh CPU render of the whole request. The default timeout for each setup stage and each phrase on the GPU is 10 seconds. Set `timeoutMs` to adjust it. Invalid model data or malformed input still raises an error.
+
+The default neural decoder uploads about 26.2 MiB of unpacked weights once. Scratch buffers require roughly 1.34 MiB per second of audio in the current phrase, excluding driver overhead. GPU setup and transfer costs can outweigh the gain on very short prompts. Reuse a renderer across requests.
+
+`npm test` includes CPU and adapter-fallback checks. To exercise actual hardware, run `npm install --no-save --package-lock=false webgpu@0.6.2` and `npm run test:webgpu` after building. The hardware test requires a working adapter, checks the waveform against the CPU renderer, validates word timing and device loss, and reports warm median timings for both paths.
 
 ## Listen to the voices
 
@@ -39,6 +90,10 @@ These original 24 kHz WAVs and scores are from the v1.6.0 release, before the [l
 | **Male speech** | *"I thought the rain would last all afternoon. Then the sky turned blue, and we could see the sea again. It felt wonderful to step outside into the warm evening air."* | 9.11 s | **4.45** | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_male_5mb.wav) · [Repo](demo/audio/demo_male_5mb.wav) |
 | **Female speech** | *"Good morning! Honestly, I can't believe how realistic a five megabyte voice model can sound right on your CPU. Shall we take a walk down to the bakery?"* | 8.47 s | **4.47** | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_female_5mb.wav) · [Repo](demo/audio/demo_female_5mb.wav) |
 | **Two-speaker dialogue + laughter** | Male & female conversation with inline `[chuckle]` and `[laugh]` vocal SFX | 16.96 s | — | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_dialogue_5mb.wav) · [Repo](demo/audio/demo_dialogue_5mb.wav) |
+
+### What's new in v1.8.0
+
+Voice Studio now tries [WebGPU for neural speech](#webgpu-neural-speech) by default. The device badge shows where your speech runs. Select **CPU only** to keep graphics memory free. The new asynchronous renderer preserves word and viseme timings and retries a failed request on CPU. Existing synchronous code still runs on CPU.
 
 ### What's new in v1.7.0
 

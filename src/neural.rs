@@ -23,6 +23,8 @@ mod flow;
 mod packed;
 mod prosody;
 mod tract;
+#[cfg(all(target_arch = "wasm32", not(feature = "compact-player")))]
+pub(crate) mod webgpu;
 #[cfg(feature = "dev-hooks")]
 mod training;
 
@@ -1550,7 +1552,7 @@ impl NeuralVoice {
         Some((pcm, synced))
     }
 
-    fn synthesize_chunk(
+    fn encode_chunk(
         &self,
         toks: &[TokMeta],
         spk: usize,
@@ -1774,6 +1776,15 @@ impl NeuralVoice {
         }
         drop(fr_feat);
 
+        (h_up, mel_meta)
+    }
+
+    fn decode_chunk(&self, mut h_up: Vec<f32>, meta: &[MelFrameMeta], cfg: &VoiceConfig) -> Vec<f32> {
+        let t_len = meta.len();
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        let mut row_buf = Vec::new();
+
         // 5. Mel Decoder + Multi-Layer PostNet
         for blk in &self.dec_blocks {
             blk.forward_inplace(&mut h_up, t_len, &mut buf_a, &mut buf_b, &mut row_buf);
@@ -1807,8 +1818,7 @@ impl NeuralVoice {
         drop((buf_a, buf_b));
 
         // 6. Vocos-24kHz Vocoder
-        let pcm = self.vocode_mel(&mel, t_len, Some((&mel_meta, cfg)));
-        (pcm, mel_meta)
+        self.vocode_mel(&mel, t_len, Some((meta, cfg)))
     }
 
     fn build_chunk_frames(
@@ -1946,63 +1956,17 @@ impl NeuralVoice {
     /// Synthesizes a full [`Plan`] into 24 kHz mono audio with exact neural-duration-locked
     /// lip-sync [`Frame`]s and [`crate::WordTiming`]s.
     pub fn synthesize(&self, plan: &Plan, cfg: &VoiceConfig) -> Speech {
-        if plan.is_empty() {
-            return Speech {
-                samples: Vec::new(),
-                sample_rate: crate::SAMPLE_RATE,
-                text: plan.normalized.clone(),
-                ipa: plan.ipa.clone(),
-                words: Vec::new(),
-                frames: Vec::new(),
-            };
+        let mut run = Utterance::new(plan, cfg);
+        while let Some(input) = run.next(self, cfg) {
+            let pcm = self.decode_chunk(input, &run.meta, cfg);
+            run.append(pcm, cfg);
         }
+        self.finish(run, plan, cfg)
+    }
 
-        let spk = usize::from(cfg.gender == Gender::Female);
-        let groups = prosody::chunks(plan);
-        let mut rng = crate::timeline::Rng::new(cfg.seed, &plan.normalized);
-        let mut phrase_rng = crate::timeline::Rng::new(cfg.seed ^ 0xB526_EC81, &plan.normalized);
-        let mut delivery = prosody::Delivery::default();
+    fn finish(&self, run: Utterance, plan: &Plan, cfg: &VoiceConfig) -> Speech {
+        let Utterance { mut samples, mut synced_frames, groups, .. } = run;
         let base_f0 = cfg.pitch_hz.clamp(55.0, 480.0);
-        let mut samples: Vec<f32> = Vec::new();
-        let mut synced_frames: Vec<Frame> = Vec::new();
-        let mut spoken_seconds = 0.0;
-        #[cfg(feature = "dev-hooks")]
-        training::utterance(spk, groups.len(), self.dim);
-        for (index, toks) in groups.iter().enumerate() {
-            #[cfg(feature = "dev-hooks")]
-            training::chunk(synced_frames.len(), toks);
-            let (mut chunk, mel_meta) = self.synthesize_chunk(toks, spk, cfg, &mut rng, &delivery);
-            if chunk.is_empty() {
-                continue;
-            }
-            pad_pcm_to_frame_multiple(&mut chunk);
-            delivery::balance_accents(&mut chunk, &mel_meta, spk == 1);
-            if spk == 1 && toks.last().is_some_and(|t| prosody::falling(t.feats[0])) {
-                delivery::support_ending(&mut chunk, &mel_meta);
-            }
-            delivery::finish_chunk(&mut chunk, cfg);
-            let fade = 120.min(chunk.len() / 2);
-            for i in 0..fade {
-                let g = i as f32 / fade.max(1) as f32;
-                chunk[i] *= g;
-                let e = chunk.len() - 1 - i;
-                chunk[e] *= g;
-            }
-
-            let c_frames = Self::build_chunk_frames(&chunk, &mel_meta, cfg, synced_frames.len());
-            synced_frames.extend(c_frames);
-            samples.extend_from_slice(&chunk);
-
-            spoken_seconds += chunk.len() as f64 * cfg.speed / crate::SAMPLE_RATE as f64;
-            if index + 1 < groups.len() {
-                delivery.advance(&mut phrase_rng, cfg, toks, &groups[index + 1]);
-                let punc = toks.last().unwrap().punc;
-                delivery::append_gap(&mut samples, &mut synced_frames, cfg, punc, spoken_seconds, delivery.pause);
-                if !crate::plan::is_continuation_mark(punc) {
-                    spoken_seconds = 0.0;
-                }
-            }
-        }
 
         // Level active speech RMS consistently across male/female (~0.105) so neural speech
         // sits comfortably beside physical voices and neural SFX without clipping.
@@ -2081,6 +2045,94 @@ impl NeuralVoice {
             ipa: plan.ipa.clone(),
             words,
             frames: synced_frames,
+        }
+    }
+}
+
+// One phrase in flight. Both renderers use exactly the same duration rounding,
+// seeded delivery, inter-phrase pauses, lip sync and final loudness adjustment.
+// The asynchronous host can hold this state while WebGPU decodes one phrase.
+struct Utterance {
+    groups: Vec<Vec<TokMeta>>,
+    index: usize,
+    rng: crate::timeline::Rng,
+    phrase_rng: crate::timeline::Rng,
+    delivery: prosody::Delivery,
+    meta: Vec<MelFrameMeta>,
+    samples: Vec<f32>,
+    synced_frames: Vec<Frame>,
+    spoken_seconds: f64,
+}
+
+impl Utterance {
+    fn new(plan: &Plan, cfg: &VoiceConfig) -> Self {
+        Self {
+            groups: prosody::chunks(plan),
+            index: 0,
+            rng: crate::timeline::Rng::new(cfg.seed, &plan.normalized),
+            phrase_rng: crate::timeline::Rng::new(cfg.seed ^ 0xB526_EC81, &plan.normalized),
+            delivery: prosody::Delivery::default(),
+            meta: Vec::new(),
+            samples: Vec::new(),
+            synced_frames: Vec::new(),
+            spoken_seconds: 0.0,
+        }
+    }
+
+    fn next(&mut self, voice: &NeuralVoice, cfg: &VoiceConfig) -> Option<Vec<f32>> {
+        let spk = usize::from(cfg.gender == Gender::Female);
+        #[cfg(feature = "dev-hooks")]
+        if self.index == 0 {
+            training::utterance(spk, self.groups.len(), voice.dim);
+        }
+        while let Some(toks) = self.groups.get(self.index) {
+            self.index += 1;
+            #[cfg(feature = "dev-hooks")]
+            training::chunk(self.synced_frames.len(), toks);
+            let (input, meta) = voice.encode_chunk(toks, spk, cfg, &mut self.rng, &self.delivery);
+            if !input.is_empty() {
+                self.meta = meta;
+                return Some(input);
+            }
+        }
+        None
+    }
+
+    fn append(&mut self, mut chunk: Vec<f32>, cfg: &VoiceConfig) {
+        if chunk.is_empty() {
+            return;
+        }
+        let female = cfg.gender == Gender::Female;
+        let toks = &self.groups[self.index - 1];
+        pad_pcm_to_frame_multiple(&mut chunk);
+        delivery::balance_accents(&mut chunk, &self.meta, female);
+        if female && toks.last().is_some_and(|t| prosody::falling(t.feats[0])) {
+            delivery::support_ending(&mut chunk, &self.meta);
+        }
+        delivery::finish_chunk(&mut chunk, cfg);
+        let fade = 120.min(chunk.len() / 2);
+        for i in 0..fade {
+            let g = i as f32 / fade.max(1) as f32;
+            chunk[i] *= g;
+            let e = chunk.len() - 1 - i;
+            chunk[e] *= g;
+        }
+
+        let frames = NeuralVoice::build_chunk_frames(&chunk, &self.meta, cfg, self.synced_frames.len());
+        self.synced_frames.extend(frames);
+        self.samples.extend_from_slice(&chunk);
+
+        self.spoken_seconds += chunk.len() as f64 * cfg.speed / crate::SAMPLE_RATE as f64;
+        if let Some(next) = self.groups.get(self.index) {
+            self.delivery.advance(&mut self.phrase_rng, cfg, toks, next);
+            let punc = toks.last().unwrap().punc;
+            delivery::append_gap(
+                &mut self.samples, &mut self.synced_frames, cfg, punc,
+                self.spoken_seconds, self.delivery.pause,
+            );
+            if !crate::plan::is_continuation_mark(punc) {
+                self.spoken_seconds = 0.0;
+            }
         }
     }
 }

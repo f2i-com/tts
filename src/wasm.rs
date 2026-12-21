@@ -1326,11 +1326,14 @@ mod ffi {
 
     use super::*;
     use crate::TTS;
+    use crate::neural::webgpu::Session;
 
     #[derive(Default)]
     struct WasmHost {
         instances: Vec<Option<TTS>>,
         streams: Vec<Option<crate::SpeechStream>>,
+        gpu_run: Option<Session>,
+        gpu_speech: bool,
         scratch_in: Vec<u8>,
         scratch_f32: Vec<f32>,
         out_samples: Vec<f32>,
@@ -1780,6 +1783,91 @@ mod ffi {
             h.out_bytes = wav;
             0
         })
+    }
+
+    // One optional asynchronous neural render per module instance. A positive
+    // result means the host can read a tensor via tts_samples_*. Zero marks
+    // the end of the graph or utterance. No browser imports in the WASM ABI.
+    #[no_mangle]
+    pub extern "C" fn tts_gpu_layer(handle: i32, index: usize) -> i32 {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let Ok(Some(model)) = h.get_inst(handle).map(|t| t.neural_voice.clone()) else {
+                return h.set_err("WebGPU requires a neural voice");
+            };
+            if let Some(json) = model.gpu_layer(index, &mut h.out_samples) {
+                h.out_json = json;
+                1
+            } else {
+                h.out_samples = Vec::new();
+                0
+            }
+        })
+    }
+
+    impl WasmHost {
+        fn advance(&mut self, mut run: Session) -> i32 {
+            if let Some(input) = run.next() {
+                self.out_samples = input;
+                self.gpu_run = Some(run);
+                1
+            } else {
+                self.scratch_f32 = Vec::new();
+                let speech = run.finish();
+                if self.gpu_speech {
+                    self.store_speech(speech, None);
+                } else {
+                    self.out_samples = Vec::new();
+                    self.out_bytes = speech.to_wav();
+                }
+                0
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_gpu_start(handle: i32, ptr: usize, len: usize, speech: bool) -> i32 {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let text = match h.read_str(ptr, len) {
+                Ok(s) => s,
+                Err(e) => return h.set_err(e),
+            };
+            let inst = match h.get_inst(handle) {
+                Ok(inst) => inst,
+                Err(e) => return h.set_err(e),
+            };
+            let Some(model) = inst.neural_voice.clone() else {
+                return h.set_err("WebGPU requires a neural voice");
+            };
+            let run = Session::new(model, inst.plan(&text), inst.config.clone());
+            h.gpu_speech = speech;
+            h.advance(run)
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_gpu_next() -> i32 {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            let Some(mut run) = h.gpu_run.take() else {
+                return h.set_err("No pending WebGPU phrase");
+            };
+            if let Err(e) = run.accept(&mut h.scratch_f32) {
+                return h.set_err(e);
+            }
+            h.advance(run)
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn tts_gpu_cancel() {
+        HOST.with(|h| {
+            let mut h = h.borrow_mut();
+            h.gpu_run = None;
+            h.scratch_f32 = Vec::new();
+            h.out_samples = Vec::new();
+        });
     }
 
     #[no_mangle]

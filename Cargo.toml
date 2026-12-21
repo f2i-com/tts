@@ -1,11 +1,11 @@
 [package]
 name = "tts"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 license = "Apache-2.0"
 homepage = "https://tts.computer"
 repository = "https://github.com/f2i-com/tts"
-description = "TTS (tts.computer) synthesizes speech and singing in Rust and self-contained WebAssembly with a physical vocal tract and optional neural voices on CPU."
+description = "TTS (tts.computer) synthesizes speech and singing in Rust and self-contained WebAssembly with a physical vocal tract and neural speech on WebGPU or CPU."
 keywords = ["tts", "speech-synthesis", "wasm", "formant", "singing"]
 categories = ["multimedia::audio", "wasm"]
 

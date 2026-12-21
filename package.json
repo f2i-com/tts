@@ -1,6 +1,6 @@
 {
   "name": "tts",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -11,7 +11,8 @@
     "build:compact": "node tools/build_compact.mjs",
     "build:tract": "node tools/build_wasm.mjs && node tools/build_tract_demo.mjs --model",
     "build:site": "node tools/build_site.mjs",
-    "test": "cargo test --release && node tests/smoke.mjs",
+    "test": "cargo test --release && node tests/smoke.mjs && node tests/webgpu.mjs",
+    "test:webgpu": "node tests/webgpu.mjs --gpu",
     "eval": "python tools/eval.py score --tag current",
     "demo": "node demo/serve.mjs"
   }

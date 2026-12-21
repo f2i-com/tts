@@ -19,7 +19,7 @@
       <span class="studio-title">Voice Studio</span>
     </div>
     <div class="topbar-right">
-      <span class="local-indicator">Local CPU</span>
+      <span class="local-indicator" id="deviceBadge" role="status" aria-live="polite">Local CPU</span>
       <span class="perf" id="perfBadge" title="Output format and how fast the last utterance rendered">24 kHz mono</span>
       <button id="themeBtn" class="quiet" type="button" title="Switch between automatic, light and dark">Theme: auto</button>
     </div>
@@ -250,6 +250,16 @@
             <option value="none">Vocal tract only</option>
             <option value="bark">Bark polish (185 KB)</option>
           </select>
+        </div>
+        <div id="speechCompute" hidden>
+          <div class="model-row">
+            <label for="speechDevice">Neural speech</label>
+            <select id="speechDevice" autocomplete="off" aria-describedby="deviceNote">
+              <option value="auto">Auto · WebGPU or CPU</option>
+              <option value="cpu">CPU only</option>
+            </select>
+          </div>
+          <p id="deviceNote" class="source-note" role="status"></p>
         </div>
         <div id="strengthWrap" hidden>
           <label class="slider">
