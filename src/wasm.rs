@@ -4,7 +4,7 @@
 //! with **zero external imports** and embeds the complete JavaScript `TTS` wrapper
 //! (`src/glue.js`) right inside the `.wasm` binary (`tts_glue_ptr` / `tts_glue_len`).
 
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#![cfg_attr(any(not(target_arch = "wasm32"), feature = "compact-player"), allow(dead_code))]
 
 use std::collections::HashMap;
 
@@ -1317,7 +1317,10 @@ pub(crate) fn parse_chorus_payload(
 // Zero-Import WebAssembly C-ABI Exports (compiled on `wasm32`)
 // ============================================================================
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "compact-player"))]
+mod compact;
+
+#[cfg(all(target_arch = "wasm32", not(feature = "compact-player")))]
 mod ffi {
     use std::cell::RefCell;
 

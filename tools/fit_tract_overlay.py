@@ -69,7 +69,29 @@ def controls(ac, vis, phones):
     )
 
 
-def measure(task, *, timing=False):
+def phone_warp(source, target):
+    """Map two readings of one plan, using phone edges in 5 ms frames."""
+    if not source or [p[0] for p in source] != [p[0] for p in target]:
+        raise ValueError("Teacher and tract phone sequences disagree")
+    anchors = []
+    for sequence in (source, target):
+        spans = np.asarray([p[1:] for p in sequence], dtype=float)
+        if (
+            not np.isfinite(spans).all()
+            or (spans[:, 1] <= spans[:, 0]).any()
+            or (np.diff(spans.ravel()) < 0).any()
+        ):
+            raise ValueError("Invalid phone timing")
+        anchors.append(spans.ravel() * HOP / SR)
+    # At a shared edge one speaker may have a silent gap. Place that
+    # boundary midway through the gap instead of dropping one endpoint.
+    x, y = anchors
+    edges, starts, counts = np.unique(x, return_index=True, return_counts=True)
+    mapped = np.add.reduceat(y, starts) / counts
+    return lambda t: np.interp(t, edges, mapped)
+
+
+def measure(task, *, timing=False, paired_phones=False):
     work, refs, key = task
     student = np.fromfile(work / (key + ".f32"), "<f4")
     teacher, rate = sf.read(refs / (key + ".wav"))
@@ -78,12 +100,21 @@ def measure(task, *, timing=False):
     if rate != SR or teacher.ndim != 1 or len(student) != len(ac) * HOP:
         raise ValueError("Expected matched mono 24 kHz speech for " + key)
     phone = np.zeros(len(ac), dtype=int)
-    for name, start, end in json.loads((work / (key + ".phones.json")).read_text()):
+    source = json.loads((work / (key + ".phones.json")).read_text())
+    for name, start, end in source:
         phone[start:end] = PHONES.index(name)
-    warp = align.warp(resample_poly(student, 2, 3), 16000, resample_poly(teacher, 2, 3), 16000)
     t = np.arange(len(ac)) * HOP / SR
-    mapped = warp(t[:, None] - 0.0125 + np.arange(-2, 3) * 0.010).mean(1) + 0.0125
-    speed = (warp(t + 0.0275) - warp(t - 0.0525)) / 0.080
+    if paired_phones:
+        warp = phone_warp(source, json.loads((refs / (key + ".phones.json")).read_text()))
+        # In the v1.6 neural voice, changes in band energy lead its phone
+        # labels by five frames relative to the tract. Shift the acoustic
+        # targets only. Word timing and the duration ratios stay intact.
+        mapped = np.maximum(warp(t) - 5 * HOP / SR, 0.0)
+        speed = (warp(t + 0.04) - warp(t - 0.04)) / 0.08
+    else:
+        warp = align.warp(resample_poly(student, 2, 3), 16000, resample_poly(teacher, 2, 3), 16000)
+        mapped = warp(t[:, None] - 0.0125 + np.arange(-2, 3) * 0.010).mean(1) + 0.0125
+        speed = (warp(t + 0.0275) - warp(t - 0.0525)) / 0.080
     src, level = features(student)
     ref, rl = features(teacher)
     src = src[:-1]

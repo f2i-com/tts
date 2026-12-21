@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import init from "../pkg/tts.js";
 
-const [wasm, profiles, dir, mode, speaker, profileId, overlay] = process.argv.slice(2);
+const [wasm, profiles, dir, mode, speaker, profileId, overlay, teacher, refs] = process.argv.slice(2);
 const { TTS, encodeWav } = await init(fs.readFileSync(wasm));
 const jobs = JSON.parse(fs.readFileSync(0, "utf8"));
 for (const gender of speaker ? [speaker] : ["male", "female"]) {
@@ -15,16 +15,48 @@ for (const gender of speaker ? [speaker] : ["male", "female"]) {
   if (overlay && voice.loadOverlay(fs.readFileSync(overlay)) !== "any") {
     throw new Error("Expected shared physical overlay");
   }
+  // Render the same plan with the stock neural voice. Use the original
+  // register for each gender, without copying tract profile settings.
+  const reference = teacher && new TTS(config.gender);
+  if (reference && (!refs || reference.loadOverlay(fs.readFileSync(teacher)) !== "any")) {
+    throw new Error("Expected a shared neural teacher and reference directory");
+  }
+  function rhythm(out, speech, arp) {
+    const spans = (list, key) => list.map(p =>
+      [p[key], Math.round(p.start * 200), Math.round(p.end * 200)]);
+    const fields = speech.acousticFields;
+    const f0 = fields.indexOf("f0");
+    if (f0 < 0) throw new Error("Missing pitch track");
+    const pitch = [];
+    for (let i = f0; i < speech.acoustics.length; i += fields.length)
+      pitch.push(Math.round(10 * speech.acoustics[i]));
+    fs.writeFileSync(out + ".rhythm.json", JSON.stringify({
+      arp, pitch, words: spans(speech.words, "word"), phones: spans(speech.phones, "phone"),
+    }));
+  }
   for (const [index, text] of jobs) {
     const out = path.join(dir, gender + "_" + String(index).padStart(3, "0"));
     const speech = voice.speak(text);
+    if (reference) {
+      const take = reference.speak(text);
+      const dest = path.join(refs, path.basename(out));
+      if (mode === "--rhythm") rhythm(dest, take, reference.arpabet(text));
+      fs.writeFileSync(dest + ".wav", encodeWav(take.samples, take.sampleRate));
+      fs.writeFileSync(dest + ".phones.json", JSON.stringify(take.phones.map(p =>
+        [p.phone, Math.round(p.start * 200), Math.round(p.end * 200)])));
+    }
     const plan = voice.arpabet(text).split(/\s+/).filter(s => s !== "|");
     const vowels = plan.filter(s => /[012]$/.test(s));
     const spans = speech.phones.filter(p => /^(IY|IH|EH|AE|AA|AO|UH|UW|AH|AX|ER|EY|AY|OY|AW|OW)$/.test(p.phone));
     if (spans.length !== vowels.length || spans.some((p, i) => p.phone !== vowels[i].slice(0, -1))) {
       throw new Error("Vowel alignment mismatch in " + out);
     }
-    if (mode === "--tract" || mode === "--detail") {
+    if (mode === "--rhythm") {
+      rhythm(out, speech, voice.arpabet(text));
+    } else if (mode === "--vowels") {
+      fs.writeFileSync(out + ".phones.json", JSON.stringify(speech.phones.map(p =>
+        [p.phone, Math.round(p.start * 200), Math.round(p.end * 200)])));
+    } else if (mode === "--tract" || mode === "--detail") {
       // Keep the same 5 ms phone and articulator controls as the renderer.
       const acoustic = speech.acoustics;
       fs.writeFileSync(out + ".ac", new Uint8Array(acoustic.buffer, acoustic.byteOffset, acoustic.byteLength));
@@ -45,4 +77,5 @@ for (const gender of speaker ? [speaker] : ["male", "female"]) {
       [p.phone, +vowels[i].endsWith("1"), p.start, p.end])));
   }
   voice.free();
+  reference?.free();
 }

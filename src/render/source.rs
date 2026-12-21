@@ -53,6 +53,7 @@ pub(super) struct Motion {
     /// H1-H4 magnitude changes in dB and H2 phase in radians.
     pub partials: [f32; 5],
     pub formant_offset_hz: [f32; 3],
+    pub vowel: super::vowel::Gesture,
     pub laxity: f32,
     pitch: f32,
 }

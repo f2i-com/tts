@@ -17,6 +17,7 @@
   button,select{background:#eff3f5;color:#13202b;border:1px solid #d7e0e6}
   button:hover,select:hover{filter:brightness(.96)}
   button:disabled{opacity:.5;cursor:default}
+  [hidden]{display:none}
   select{min-width:120px}
   #play{background:#bc2258;border-color:transparent;color:white;min-width:110px}
   textarea{margin:1.2rem 0 .75rem;display:block;width:100%;border:1px solid #bccbd4;color:inherit;border-radius:10px;padding:1rem;font:1.26rem/1.5 Georgia,serif;resize:vertical}
@@ -56,16 +57,23 @@
     <div class="buttons">
       <button id="play" disabled>Play</button>
       <button id="plain" disabled>{{compare}}</button>
+      {{#plus}}
+      <button id="switchModel" disabled>Load neural voice…</button>
+      <input type="file" id="neuralFile" accept=".ttsn" hidden>
+      {{/plus}}
     </div>
+    {{#plus}}
+    <small id="fileHint">Optional · Choose a local neural.ttsn file for more lifelike speech. No upload.</small>
+    {{/plus}}
   </section>
   <footer><span id="status" role="status">Loading voices…</span><a id="save" hidden>Save WAV</a></footer>
 </main>
 <script>
-let profiles;
+
 const $ = id => document.getElementById(id);
 const sound = $("audio");
 const statusText = $("status");
-let TTS, encodeWav, url, model, defaultMix;
+let url, defaultMix;
 function show() {
   $("amount").value = $("detail").value + "%";
   $("hz").value = $("pitch").value + " Hz";
@@ -73,12 +81,68 @@ function show() {
 }
 function reset() {
   const profile = profiles[$("voice").value];
-  $("detail").value = Math.round((defaultMix ?? profile.tractDetail) * 100);
   $("pitch").value = profile.pitchHz;
   $("length").value = profile.tractLengthCm;
+  {{#plus}}if (neural) return show();{{/plus}}
+  $("detail").value = Math.round((defaultMix ?? profile.tractDetail) * 100);
   $("folds").checked = false;
   show();
 }
+function fillVoices() {
+  $("voice").replaceChildren(...profiles.map(({label}, index) => new Option(label, index)));
+}
+{{#plus}}
+let neural, physical;
+const sizeLabel = document.querySelector("header span");
+const physicalSize = sizeLabel.textContent;
+function switchModel(next, size) {
+  if (next) {
+    physical = { profiles, index: $("voice").value, pitch: $("pitch").value, length: $("length").value };
+    profiles = TTS.presets().filter(p => p.id === "male" || p.id === "female");
+  } else {
+    neural.free();
+    profiles = physical.profiles;
+  }
+  neural = next;
+  fillVoices();
+  if (neural) {
+    reset();
+  } else {
+    $("voice").value = physical.index;
+    $("pitch").value = physical.pitch;
+    $("length").value = physical.length;
+    show();
+  }
+  for (const el of [$("detail").parentElement, $("folds").parentElement, $("plain"), $("fileHint")])
+    el.hidden = Boolean(neural);
+  document.querySelector("h1").textContent = neural ? "Neural voice" : "Vocal tract";
+  sizeLabel.textContent = neural ? "Model · " + size.toLocaleString("en-US") + " bytes" : physicalSize;
+  $("switchModel").textContent = neural ? "Return to vocal tract" : "Load neural voice…";
+  sound.pause();
+  sound.hidden = $("save").hidden = true;
+  render(false, false);
+}
+$("switchModel").onclick = () => neural ? switchModel(null) : $("neuralFile").click();
+$("neuralFile").onchange = async event => {
+  const [file] = event.target.files;
+  if (!file) return;
+  event.target.value = "";
+  $("switchModel").disabled = true;
+  let candidate;
+  try {
+    if (await file.slice(0, 4).text() !== "TTSN") throw Error("Wrong model type");
+    candidate = new TTS("male");
+    candidate.loadOverlay(await file.arrayBuffer());
+  } catch {
+    candidate?.free();
+    statusText.textContent = "Could not load this voice. Choose a valid neural.ttsn file.";
+    return;
+  } finally {
+    $("switchModel").disabled = false;
+  }
+  switchModel(candidate, file.size);
+};
+{{/plus}}
 function trace(samples) {
   const canvas = $("wave"), ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -98,35 +162,58 @@ function render(plain, play) {
   try {
     const profile = profiles[$("voice").value];
     const name = profile.label;
-    const detail = plain ? 0 : Number($("detail").value);
-    voice = new TTS({...profile, pitchHz: Number($("pitch").value), tractLengthCm: Number($("length").value),
-      folds: $("folds").checked, tractDetail: model ? profile.tractDetail : detail / 100});
-    if (model && detail) {
-      voice.loadOverlay(model);
-      voice.setOverlayStrength(detail / 100);
+    const settings = { pitchHz: Number($("pitch").value), tractLengthCm: Number($("length").value) };
+    let result;
+    {{#plus}}
+    if (neural) {
+      neural.configure({preset: profile.id, ...settings});
+      result = neural.speak(text);
+      $("save").download = "Neural-" + name + ".wav";
+      statusText.textContent = name + " · Neural voice";
+    } else
+    {{/plus}}
+    {
+      const detail = plain ? 0 : Number($("detail").value);
+      voice = new TTS({...profile, ...settings, folds: $("folds").checked, tractDetail: model ? profile.tractDetail : detail / 100});
+      {{#plus}}
+      if (detail) {
+        voice.loadOverlay(model);
+        voice.setOverlayStrength(detail / 100);
+      }
+      {{/plus}}
+      result = voice.speak(text);
+      $("save").download = name + "-" + detail + ".wav";
+      const source = $("folds").checked ? "Simulated folds" : model || detail ? "Neural pulse" : "Equation pulse";
+      statusText.textContent = name + " · " + source + " · " + detail + (model ? "% overlay" : "% detail");
     }
-    const result = voice.speak(text);
     if (!result.samples.length) throw Error("Enter some words to hear them.");
     trace(result.samples);
     const wav = new Blob([encodeWav(result.samples, result.sampleRate)], {type:"audio/wav"});
     if (url) URL.revokeObjectURL(url);
     url = URL.createObjectURL(wav);
     sound.src = $("save").href = url;
-    $("save").download = name + "-" + detail + ".wav";
     sound.hidden = $("save").hidden = false;
-    const source = $("folds").checked ? "Simulated folds" : model || detail ? "Neural pulse" : "Equation pulse";
-    statusText.textContent = name + " · " + source + " · " + detail + (model ? "% overlay" : "% detail") + " · " +
-      (result.samples.length / result.sampleRate).toFixed(2) + " s";
+    statusText.textContent += " · " + (result.samples.length / result.sampleRate).toFixed(2) + " s";
     if (play) sound.play().catch(() => { statusText.textContent = "Press play on the audio player."; });
   } catch (error) { statusText.textContent = error.message; }
   finally { voice?.free(); }
 }
-$("voice").onchange = () => { reset(); if (TTS) render(false, false); };
-$("reset").onclick = () => { if (TTS) { reset(); render(false, false); } };
+$("voice").onchange = $("reset").onclick = () => { reset(); if (TTS) render(false, false); };
 $("settings").oninput = show;
 $("play").onclick = () => render(false, true);
 $("plain").onclick = () => render(true, true);
+fillVoices();
+{{#plus}}
+defaultMix = new DataView(model).getFloat32(20, true);
+$("switchModel").disabled = false;
+{{/plus}}
+reset();
+$("play").disabled = $("plain").disabled = false;
+render(false, false);
+</script>
+<script>
 {{decode}}
+{{restore}}
 async function unpack(data) {
   const compressed = decodePayload(data);
   const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
@@ -134,25 +221,20 @@ async function unpack(data) {
 }
 (async () => {
   try {
-    const settings = JSON.parse(new TextDecoder().decode(await unpack("{{settings}}")));
-    document.querySelector("style").textContent = settings.css;
-    profiles = settings.profiles;
-    profiles.forEach(({label}, index) => $("voice").append(new Option(label, index)));
-    const encoded = "{{model}}";
-    if (encoded) {
-      model = await unpack(encoded);
-      defaultMix = new DataView(model).getFloat32(20, true);
-    }
-    reset();
-    const {instance} = await WebAssembly.instantiate(await unpack("{{wasm}}"));
+    const ui = JSON.parse(new TextDecoder().decode(await unpack("{{settings}}")));
+    document.querySelector("main").innerHTML = ui.markup;
+    document.querySelector("style").textContent = ui.css;
+    const wasm = restore(new Uint8Array(await unpack("{{wasm}}")), ui.tables);
+    const {instance} = await WebAssembly.instantiate(wasm);
     const w = instance.exports;
     const glue = new TextDecoder().decode(new Uint8Array(w.memory.buffer, w.tts_glue_ptr(), w.tts_glue_len()));
-    ({TTS, encodeWav} = Function("wasm", glue)(w));
-    $("play").disabled = $("plain").disabled = false;
-    render(false, false);
+    const api = Function("wasm", glue)(w);
+    const model = {{model}};
+    Function("profiles", "model", "{ TTS, encodeWav }", ui.controls)(ui.profiles, model, api);
   } catch (error) {
-    document.querySelector("main").style.visibility = "visible";
-    statusText.textContent = "Unable to start the voices. " + error.message;
+    const main = document.querySelector("main");
+    main.style.visibility = "visible";
+    main.textContent = "Unable to start the voices. " + error.message;
   }
 })();
 </script>

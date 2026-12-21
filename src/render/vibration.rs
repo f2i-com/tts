@@ -176,6 +176,9 @@ pub(super) fn apply(frames: &[Frame], motion: &mut [Motion], cfg: &VoiceConfig) 
                 }
             }
         }
+        if female && n > 21 && !cfg.articulation.is_empty() {
+            super::vowel::apply(frames, motion, start, end, cfg);
+        }
         start = end;
     }
 }

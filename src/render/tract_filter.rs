@@ -192,9 +192,92 @@ impl Model {
     }
 }
 
+// A word ending and the next onset share one response. Fade it in and
+// out over 45 ms, stopping immediately at silence. Separate vowel rows
+// follow the stress and the progress through the nucleus.
+fn flow(frames: &[Frame], i: usize, db: &mut [f32; BANDS]) {
+    const FLOW: &[u8; (2 * PHONES + 64) * BANDS] = include_bytes!("flow.bin");
+    let mut add = |row: usize, weight: f32| {
+        for (v, &byte) in db.iter_mut().zip(&FLOW[row * BANDS..]) {
+            *v += byte as i8 as f32 * weight;
+        }
+    };
+    let f = &frames[i];
+    if f.word < 0 {
+        return;
+    }
+    for direction in [-1isize, 1] {
+        for step in 1..=9 {
+            let at = i.wrapping_add_signed(direction * step);
+            let Some(other) = frames.get(at) else { break };
+            if other.word == f.word {
+                continue;
+            }
+            if other.word >= 0 && other.clause_idx == f.clause_idx {
+                let boundary = if direction < 0 { at + 1 } else { at };
+                let t = 1. - (step as f32 - 0.5) / 9.;
+                let weight = t * t * (3. - 2. * t);
+                add(frames[boundary - 1].phone as usize, weight);
+                add(PHONES + frames[boundary].phone as usize, weight);
+            }
+            break;
+        }
+    }
+    if f.phone.is_vowel() {
+        let same = |g: &Frame| g.phone == f.phone && g.word == f.word;
+        let left = frames[..i].iter().rev().take_while(|g| same(g)).count();
+        let right = frames[i + 1..].iter().take_while(|g| same(g)).count();
+        let position = (left as f32 - right as f32) / (left + right + 1) as f32;
+        let vowel =
+            2 * PHONES + f.phone as usize - Ph::IY as usize + 16 * usize::from(f.stress == 1);
+        add(vowel, 0.85);
+        add(vowel + 32, position);
+    }
+}
+
+// tools/fit_connected_speech.py fits the body and both edges separately. The neighbouring
+// targets supply context up to 30 ms before or after a transition. Everything
+// is on the existing 5 ms clock and feeds the same minimum-phase filter.
+fn connected(frames: &[Frame], i: usize, amount: f32, target: &mut [f32; BANDS]) {
+    const DATA: &[u8; 5 * PHONES * BANDS] = include_bytes!("connected.bin");
+    const RANGE: usize = 6;
+    let phone = frames[i].phone;
+    let row = |j: usize| frames[j].phone;
+    let left = (1..=RANGE)
+        .take_while(|&k| i >= k && row(i - k) == phone)
+        .count();
+    let right = (1..=RANGE)
+        .take_while(|&k| i + k < frames.len() && row(i + k) == phone)
+        .count();
+    let prev = row(i.saturating_sub(RANGE));
+    let next = row((i + RANGE).min(frames.len() - 1));
+    let rows = [
+        (phone, 1.),
+        (phone, (RANGE - left) as f32 / RANGE as f32),
+        (phone, (RANGE - right) as f32 / RANGE as f32),
+        (prev, if prev == phone { 0. } else { 0.54 }),
+        (next, if next == phone { 0. } else { 0.54 }),
+    ];
+    let mut db = [0.; BANDS];
+    for (k, (ph, weight)) in rows.into_iter().enumerate() {
+        if weight == 0. {
+            continue;
+        }
+        let start = (k * PHONES + ph as usize) * BANDS;
+        for j in 0..BANDS {
+            db[j] += weight * DATA[start + j] as i8 as f32;
+        }
+    }
+    flow(frames, i, &mut db);
+    for j in 0..BANDS {
+        target[j] += amount * (db[j] * 0.05).clamp(-7., 6.);
+    }
+}
+
 pub(super) struct Filter {
     female: bool,
     pub(super) mix: f32,
+    clarity: f32,
     db: [f32; BANDS],
     previous: [f32; TAPS],
     history: [f32; TAPS - 1],
@@ -211,6 +294,12 @@ impl Filter {
         Self {
             female: cfg.gender == Gender::Female,
             mix: (cfg.tract_detail.clamp(0., 1.) * cfg.expressiveness.clamp(0., 1.)) as f32,
+            clarity: if cfg.gender == Gender::Female && !cfg.articulation.is_empty() && !cfg.whisper
+            {
+                ((cfg.tract_detail / 0.12).clamp(0., 1.) * cfg.expressiveness.clamp(0., 1.)) as f32
+            } else {
+                0.
+            },
             db: [0.; BANDS],
             previous: IDENTITY,
             history: [0.; TAPS - 1],
@@ -223,7 +312,13 @@ impl Filter {
         self.previous = IDENTITY;
     }
 
-    pub fn process(&mut self, frames: &[Frame], i: usize, samples: &mut [f64; HOP]) {
+    pub fn process(
+        &mut self,
+        frames: &[Frame],
+        i: usize,
+        vowel: super::vowel::Gesture,
+        samples: &mut [f64; HOP],
+    ) {
         let net = model();
         let mut target = [0.; BANDS];
         if let Some(f) = frames.get(i).filter(|f| f.phone != Ph::SIL) {
@@ -244,7 +339,11 @@ impl Filter {
                 let band = if j < 5 { 1.0 } else { 0.8 };
                 target[j] = strength * (level + band * shape).clamp(-10., 8.);
             }
+            if self.clarity > 0. {
+                connected(frames, i, self.clarity, &mut target);
+            }
         }
+        vowel.colour(&mut target);
         for j in 0..BANDS {
             self.db[j] += 0.65 * (target[j] - self.db[j]);
         }
@@ -300,6 +399,89 @@ mod tests {
     }
 
     #[test]
+    fn connected_speech_respects_voice_and_bypass_controls() {
+        for mut cfg in [VoiceConfig::male(), VoiceConfig::female()] {
+            cfg.tract_detail = 0.12;
+            cfg.expressiveness = 1.;
+            assert_eq!(Filter::new(&cfg).clarity, 0.);
+            cfg.articulation.insert("OW".into(), [0; 4]);
+            if cfg.gender == Gender::Male {
+                assert_eq!(Filter::new(&cfg).clarity, 0.);
+                continue;
+            }
+            assert_eq!(Filter::new(&cfg).clarity, 1.);
+            cfg.whisper = true;
+            assert_eq!(Filter::new(&cfg).clarity, 0.);
+            cfg.whisper = false;
+            cfg.tract_detail = 0.06;
+            assert_eq!(Filter::new(&cfg).clarity, 0.5);
+            cfg.expressiveness = 0.;
+            assert_eq!(Filter::new(&cfg).clarity, 0.);
+        }
+    }
+
+    #[test]
+    fn vowel_body_is_steady_and_both_edges_respond_to_context() {
+        let mut vowel = crate::render::silent_tail_frame(187.);
+        vowel.phone = Ph::OW;
+        let mut frames = vec![vowel; 24];
+        frames[0].phone = Ph::B;
+        frames[23].phone = Ph::T;
+        let curve = |i| {
+            let mut db = [0.; BANDS];
+            connected(&frames, i, 1., &mut db);
+            assert!(db.iter().all(|v| (-7.0..=6.0).contains(v)));
+            db
+        };
+        assert_eq!(curve(7), curve(16));
+        assert_ne!(curve(1), curve(7));
+        assert_ne!(curve(22), curve(16));
+        assert_ne!(curve(1), curve(22));
+    }
+
+    #[test]
+    fn both_words_share_a_tapered_response_unless_separated() {
+        let mut f = crate::render::silent_tail_frame(187.);
+        f.word = 0;
+        f.clause_idx = 0;
+        f.phone = Ph::T;
+        let mut frames = vec![f; 30];
+        for g in &mut frames[15..] {
+            g.word = 1;
+            g.phone = Ph::W;
+        }
+        let curve = |frames: &[Frame], i| {
+            let mut db = [0.; BANDS];
+            flow(frames, i, &mut db);
+            db
+        };
+        let neutral = [0.; BANDS];
+        assert_eq!(curve(&frames, 5), neutral);
+        assert_ne!(curve(&frames, 6), neutral);
+        assert_eq!(curve(&frames, 14), curve(&frames, 15));
+        assert_ne!(curve(&frames, 14), curve(&frames, 6));
+        frames[15].clause_idx = 1;
+        assert_eq!(curve(&frames, 14), neutral);
+        frames[15].word = -1;
+        assert_eq!(curve(&frames, 14), neutral);
+        assert_eq!(curve(&frames, 16), neutral);
+    }
+
+    #[test]
+    fn held_vowel_response_tracks_progress_and_stress() {
+        let mut f = crate::render::silent_tail_frame(187.);
+        f.word = 0;
+        f.phone = Ph::IY;
+        let curve = |stress, i| {
+            let mut db = [0.; BANDS];
+            flow(&vec![Frame { stress, ..f.clone() }; 36], i, &mut db);
+            db
+        };
+        assert_ne!(curve(1, 5), curve(1, 30));
+        assert_ne!(curve(1, 16), curve(0, 16));
+    }
+
+    #[test]
     fn no_excitation_no_signal_even_with_maximum_detail() {
         let mut cfg = VoiceConfig::female();
         cfg.tract_detail = 1.;
@@ -309,14 +491,14 @@ mod tests {
         f.av = 1.;
         let frames = [f];
         let mut samples = [0.; HOP];
-        filter.process(&frames, 0, &mut samples);
+        filter.process(&frames, 0, Default::default(), &mut samples);
         assert!(filter.db.iter().any(|v| v.abs() > 0.001));
         assert_eq!(samples, [0.; HOP]);
         samples[HOP - 1] = 1.;
-        filter.process(&frames, 0, &mut samples);
+        filter.process(&frames, 0, Default::default(), &mut samples);
         filter.reset();
         samples.fill(0.);
-        filter.process(&frames, 0, &mut samples);
+        filter.process(&frames, 0, Default::default(), &mut samples);
         assert_eq!(samples, [0.; HOP]);
     }
 
@@ -324,6 +506,7 @@ mod tests {
     fn filter_keeps_its_state_across_stream_chunks() {
         for mut cfg in [VoiceConfig::male(), VoiceConfig::female()] {
             cfg.tract_detail = 1.;
+            cfg.articulation.insert("AY".into(), [0; 4]);
             for folds in [false, true] {
                 cfg.folds = folds;
                 let engine = TTS::new(cfg.clone());

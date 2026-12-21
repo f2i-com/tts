@@ -61,8 +61,14 @@ def prepare(refs, work, model, wasm, profiles, workers):
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(render, SPEAKERS))
     print(f"Rendered {len(tasks)} training clips", flush=True)
+    align_pairs(work, tasks, version, workers)
+
+
+def align_pairs(work, tasks, version, workers, *, paired_phones=False):
+    """Align the rendered tract with recordings or a second rendering of its plan."""
+    measure_pair = partial(measure, timing=True, paired_phones=paired_phones)
     with ProcessPoolExecutor(workers) as pool:
-        data = list(pool.map(partial(measure, timing=True), tasks, chunksize=4))
+        data = list(pool.map(measure_pair, tasks, chunksize=4))
     aligned, timing = zip(*data)
     np.savez(
         work / "sequences.npz",

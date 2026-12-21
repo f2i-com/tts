@@ -55,7 +55,12 @@ class OverlayFitTests(unittest.TestCase):
 
     def test_combined_model_budget(self):
         data = (ROOT / "overlays/tract.ttso").read_bytes()
-        embedded = sum(f.stat().st_size for f in (ROOT / "src").glob("*/*.bin"))
+        # The optional neural speaker responses have their own 5 MB budget.
+        tables = list((ROOT / "src").glob("*/*.bin"))
+        neural = sum(f.stat().st_size for f in tables if f.parent.name == "neural")
+        self.assertEqual(neural, 17112 + 4 + 5 * 193 * 4)
+        self.assertLess((ROOT / "overlays/neural.ttsn").stat().st_size + neural, 5_000_000)
+        embedded = sum(f.stat().st_size for f in tables) - neural
         self.assertEqual(pulse.checked_size(data), len(data) + embedded)
         self.assertLess(len(data) + embedded, 5_000_000)
         folds = (ROOT / "src/render/phonation.bin").stat().st_size

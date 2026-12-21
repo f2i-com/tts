@@ -133,6 +133,33 @@ const CHARACTERS = [
 ];
 const trainedNames = Object.fromEntries(CHARACTERS.map(([id, name]) => [`profile:${id}`, name.toLowerCase()]));
 
+// Each starting point is a handful of settings for the shared neural model.
+// Seed, folds and variation follow the listener across dialogue tags.
+// Leave them at the shared defaults when switching character cards too.
+const NEURAL_CHARACTERS = [
+  ["Rowan", "Deep", { gender: "male", pitchHz: 74, tractLengthCm: 18.72, speed: 0.85, expressiveness: 1.1,
+    neuralBlend: 0, neuralBrightness: -0.23, neuralWeight: 0.45, neuralCharacter: 5, neuralAmount: 1,
+    pauses: 1.05, room: 0.26 }],
+  ["Theo", "Brisk", { gender: "male", pitchHz: 104, tractLengthCm: 16.1, speed: 0.97, expressiveness: 1.04,
+    neuralBlend: 0.94, neuralBrightness: 0.35, neuralWeight: -0.32, neuralCharacter: 1, neuralAmount: 0.91,
+    pauses: 1.0, room: 0.3 }],
+  ["June", "Warm", { gender: "female", pitchHz: 168, tractLengthCm: 15.5, speed: 0.87, expressiveness: 1.28,
+    neuralBlend: 0.5, neuralBrightness: -0.29, neuralWeight: 0.42, neuralCharacter: 6, neuralAmount: 0.9,
+    pauses: 1.05, room: 0.32 }],
+  ["Nell", "Bright", { gender: "female", pitchHz: 214, tractLengthCm: 13.7, speed: 0.94, expressiveness: 1.19,
+    neuralBlend: 0.08, neuralBrightness: 0.32, neuralWeight: -0.34, neuralCharacter: 4, neuralAmount: 1,
+    pauses: 1.05, room: 0.3 }],
+];
+
+// Index order follows the trained resonance table in the neural overlay.
+const TIMBRES = ["Original", "Cedar", "Ivy", "Kit", "Pippa", "Basil", "Mara"];
+
+const SLIDERS_NEURAL = [
+  ["neuralBlend", "Speaker blend", 0, 1, 0.01, "percent"],
+  ["neuralBrightness", "Brightness", -1, 1, 0.01, "percent"],
+  ["neuralWeight", "Vocal weight", -1, 1, 0.01, "percent"],
+];
+
 const SINGER_VOICE_OPTIONS = [
   ["current", "Your voice"],
   ...CHARACTERS.map(([, name]) => [name.toLowerCase(), name]),
@@ -240,7 +267,7 @@ function pitchPosition(hz) {
 
 function voiceCardHtml(name, notes, pitchHz) {
   const meta = notes.map((n) => `<span>${n}</span>`).join("");
-  const marker = pitchHz ? `<span class="vc-pitch" style="--p:${pitchPosition(pitchHz).toFixed(3)}" title="${Math.round(pitchHz)} Hz"></span>` : "";
+  const marker = pitchHz ? `<span class="vc-pitch" style="--p:${pitchPosition(pitchHz).toFixed(3)}" title="Pitch setting ${Math.round(pitchHz)} Hz"></span>` : "";
   return `<span class="vc-name">${name}</span><span class="vc-meta">${meta}</span>${marker}`;
 }
 
@@ -398,6 +425,7 @@ function writeSetting(key, value) {
 }
 
 function formatVal(val, step, unit) {
+  if (unit === "percent") return `${Math.round(val * 100)}%`;
   // as many decimals as the step needs (0.05 steps show 0.75, not 0.8), without trailing zeros
   const decimals = step < 0.01 ? 3 : step < 0.1 ? 2 : step < 1 ? 1 : 0;
   const num = Number(val).toFixed(decimals).replace(/\.0+$/, "").replace(/(\.\d*?[1-9])0+$/, "$1");
@@ -810,6 +838,16 @@ function setStudioMode(mode) {
   updateApiSnippet();
 }
 
+function addVoiceTag(container, id, label) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "tag-pill";
+  button.dataset.tag = `[${id}] `;
+  button.title = `Insert [${id}]`;
+  button.textContent = label;
+  $(container).append(button);
+}
+
 function buildVoiceCards() {
   const select = $("preset");
   select.append(new Option("Custom", ""));
@@ -838,14 +876,28 @@ function buildVoiceCards() {
     card.onclick = () => loadBuiltinProfile(id, title, cardId);
     const tag = trainedNames[cardId];
     (tag ? $("tractCards") : profileHost).append(card);
-    if (tag) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "tag-pill";
-      button.dataset.tag = `[${tag}] `;
-      button.textContent = title;
-      $("characterTags").append(button);
-    }
+    if (tag) addVoiceTag("characterTags", tag, title);
+  }
+}
+
+function buildNeuralCharacters() {
+  for (const [name, note, profile] of NEURAL_CHARACTERS) {
+    const id = `neural:${name}`;
+    const tag = name.toLowerCase();
+    trainedNames[id] = tag;
+    characterDefaults.set(id, voice.registerVoice(tag, profile));
+    addVoiceTag("neuralTags", tag, name);
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "voice-card";
+    card.dataset.cardId = id;
+    card.innerHTML = voiceCardHtml(name, [note], profile.pitchHz);
+    card.onclick = () => {
+      selection++;
+      applyProfileObject(editedProfiles.get(id) ?? profile, name, id);
+      scheduleAutoSpeak();
+    };
+    $("neuralCards").append(card);
   }
 }
 
@@ -872,6 +924,7 @@ function rememberTrainedVoice() {
 }
 
 function highlightActiveCard(cardId) {
+  if (activeCardId !== cardId) $("characterName").value = "";
   activeCardId = cardId;
   $("preset").value = cardId;
   for (const el of document.querySelectorAll(".voice-card")) {
@@ -921,7 +974,8 @@ async function loadBuiltinProfile(id, label, cardId) {
       voice.configure({ preset: profile.gender, ...editedProfiles.get(cardId) });
       syncControls();
     }
-    if (trainedNames[cardId] && !NEURAL_MODELS[$("overlaySelect").value] && $("overlaySelect").value !== "tract") {
+    if (trainedNames[cardId] && $("overlaySelect").querySelector('[value="tract"]') &&
+        !NEURAL_MODELS[$("overlaySelect").value] && $("overlaySelect").value !== "tract") {
       $("overlaySelect").value = "tract";
       await loadOverlay();
     }
@@ -936,7 +990,9 @@ function updateModel() {
   const singing = studioMode === "sing";
   const on = mode === "tract" && voice.hasOverlay();
   const value = Number($("modelStrength").value);
+  syncDesigner();
   $("strengthWrap").hidden = !on;
+  $("neuralHint").hidden = Boolean(globalThis.studioAssets || singing || overlayCache.neural);
   $("strengthValue").textContent = value + "%";
   $("bypassBtn").setAttribute("aria-pressed", String(bypassed));
   $("bypassBtn").textContent = bypassed ? "Restore" : "Bypass";
@@ -951,9 +1007,36 @@ function updateModel() {
     : mode === "tract" ? "Loading trained voices…"
     : mode === "none" ? "Vocal tract without the speech overlay"
     : mode === "bark" ? "Bark spectral polish"
-    : overlayCache[mode] ? `${NEURAL_MODELS[mode].name} voice · ${(overlayCache[mode].byteLength / 1e6).toFixed(2)} MB (incl. vocal SFX)`
+    : overlayCache[mode] ? `Neural · ${(overlayCache[mode].byteLength / 1e6).toFixed(2)} MB shared by all voices, including vocal effects`
     : NEURAL_MODELS[mode].name + " voice";
   updateApiSnippet();
+}
+
+function syncDesigner() {
+  const active = studioMode !== "sing" && $("overlaySelect").value === "neural" && voice.hasOverlay();
+  const settings = voice.settings;
+  const neural = active && !settings.whisper;
+  $("neuralControls").hidden = !active;
+  $("neuralTags").hidden = !active;
+  $("neuralControlHint").hidden = !neural;
+  $("slidersNeural").hidden = !neural;
+  $("neuralTimbre").hidden = !neural;
+  $("neuralCharacter").value = String(settings.neuralCharacter);
+  $("slidersTimbre").hidden = !settings.neuralCharacter;
+  $("neuralWhisper").hidden = !active || neural;
+  document.documentElement.toggleAttribute("data-neural", neural);
+  for (const group of $("soundSelect").querySelectorAll("optgroup:not(:first-child)")) {
+    group.disabled = group.hidden = neural;
+  }
+  if (neural) {
+    const female = settings.gender === "female";
+    $("blendStart").textContent = female ? "Serena" : "Ryan";
+    $("blendEnd").textContent = female ? "More Ryan" : "More Serena";
+    if (!VOWEL_INFO[$("soundSelect").value]) selectSound(selectedVowel);
+    if ($("tabToneVowels").classList.contains("active")) {
+      document.querySelector('[data-tab="tabEssentials"]').click();
+    }
+  }
 }
 
 const overlayCache = {};
@@ -965,9 +1048,10 @@ async function loadOverlay() {
   stopPlayback(true);
   clearTimeout(autoSpeakTimer);
   voice.clearOverlay();
-  $("neuralControls").hidden = true;
+  syncDesigner();
   $("strengthWrap").hidden = true;
-  $("profileStatus").textContent = "Loading speech model…";
+  $("neuralHint").hidden = true;
+  $("profileStatus").textContent = neural && !overlayCache[mode] && !globalThis.studioAssets?.neural ? "Downloading neural voice…" : "Loading speech model…";
   for (const id of ["overlaySelect", "speak", "retake", "download", "compareBtn"]) $(id).disabled = true;
   async function bytes(url) {
     const res = await fetch(url);
@@ -986,10 +1070,9 @@ async function loadOverlay() {
         voice.loadOverlay(overlayCache[gender]);
       }
     } else if (neural) {
-      overlayCache[mode] ??= await bytes(neural.url);
+      overlayCache[mode] ??= await (globalThis.studioAssets?.neural?.() ?? bytes(neural.url));
       if (request !== overlayRequest) return;
       voice.loadOverlay(overlayCache[mode]);
-      $("neuralControls").hidden = false;
     }
     if (lastSpeech) $("status").textContent = readyText();
     updateModel();
@@ -1063,6 +1146,7 @@ function syncControls(cardId) {
   $("male").setAttribute("aria-pressed", String(s.gender === "male"));
   $("female").setAttribute("aria-pressed", String(s.gender === "female"));
   if (cardId !== undefined) highlightActiveCard(cardId);
+  syncDesigner();
   drawVowelSpace();
   updateApiSnippet();
 }
@@ -3329,6 +3413,17 @@ async function main() {
   renderChorusTracks();
   $("rawScoreInput").value = buildSoloDslFromState();
   populateSliders("slidersEssentials", SLIDERS_ESSENTIALS);
+  TIMBRES.forEach((name, idx) => $("neuralCharacter").append(new Option(name, String(idx))));
+  $("neuralCharacter").onchange = event => {
+    voice.configure({ neuralCharacter: Number(event.target.value) });
+    syncDesigner();
+    markCustomCard();
+    scheduleAutoSpeak();
+  };
+  populateSliders("slidersTimbre", [["neuralAmount", "Strength", 0, 1, 0.01, "percent"]]);
+  populateSliders("slidersNeural", SLIDERS_NEURAL);
+  $("slidersNeural").firstElementChild.insertAdjacentHTML("beforeend",
+    '<span class="blend-scale"><span id="blendStart"></span><span id="blendEnd"></span></span>');
   populateSliders("slidersFormants", SLIDERS_FORMANTS);
   populateSliders("slidersPhysics", SLIDERS_PHYSICS);
   populateSliders("slidersToneMacro", SLIDERS_TONE_MACRO);
@@ -3337,21 +3432,24 @@ async function main() {
   setupVowelCanvasInteraction();
   if (globalThis.studioAssets) {
     for (const option of Array.from($("overlaySelect").options)) {
-      if (!["none", "tract"].includes(option.value)) option.remove();
+      if (option.value !== "none" && !globalThis.studioAssets[option.value]) option.remove();
     }
   }
+  // Apply the launch choice once. A saved setup or manual model change takes
+  // precedence from here on. A single-model bundle only exposes its own overlay.
+  const modelSelect = $("overlaySelect");
+  const available = new Set(Array.from(modelSelect.options, option => option.value));
+  const requested = new URLSearchParams(location.search).get("model");
+  modelSelect.value = requested === "tract" && available.has("tract") ? "tract"
+    : available.has("neural") ? "neural" : "tract";
+  if (available.has("neural")) buildNeuralCharacters();
   // A script can use any character before their card has been clicked.
   const trained = await Promise.allSettled(CHARACTERS.map(async ([id, title]) => {
     const profile = await readProfile(id);
     characterDefaults.set(`profile:${id}`, voice.registerVoice(title.toLowerCase(), profile));
     return profile;
   }));
-  if (!globalThis.studioAssets) {
-    $("overlaySelect").value = "neural";
-    voice.configure("male");
-    baseSettingsSnapshot = structuredCloneSettings(voice.settings);
-    syncControls("male");
-  } else if (trained[0].status === "fulfilled") {
+  if (trained[0].status === "fulfilled") {
     applyProfileObject(trained[0].value, "Ryan", "profile:qwen_male");
   } else {
     syncControls("male");
@@ -3382,20 +3480,11 @@ async function main() {
     };
   }
 
-  // Script director inline tag palette
-  for (const btn of document.querySelectorAll("#scriptToolbar .tag-pill")) {
-    btn.onclick = () => {
-      const ta = $("text");
-      const tag = btn.dataset.tag || "";
-      const start = ta.selectionStart ?? ta.value.length;
-      const end = ta.selectionEnd ?? ta.value.length;
-      ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
-      ta.focus();
-      ta.selectionStart = ta.selectionEnd = start + tag.length;
-      updateLivePhonetics();
-      updateApiSnippet();
-    };
-  }
+  // Also handle character tags pinned after the initial toolbar was built.
+  $("scriptToolbar").onclick = event => {
+    const tag = event.target.closest("button[data-tag]")?.dataset.tag;
+    if (tag) insertTagAtCursor(tag);
+  };
 
   // Singing arrangement switcher & chorus controls
   $("singViewChorusBtn").onclick = () => setSingSubView("chorus");
@@ -3612,10 +3701,20 @@ async function main() {
     updateApiSnippet();
     speak(0);
   };
-  $("pinVoiceBtn").onclick = () => {
+  $("previewCharacter").onclick = () => {
+    clearTimeout(autoSpeakTimer);
+    previewShortPhrase("I thought the rain would last all afternoon. Then the sky turned blue.");
+  };
+  $("resumeNeural").onclick = () => {
+    voice.configure({ whisper: false });
+    syncControls();
+    scheduleAutoSpeak();
+  };
+  function pinVoice(name) {
+    selection++;
     const idx = ++pinnedVoiceCounter;
     const id = `voice_${idx}`;
-    const label = `Voice ${idx}`;
+    const label = name || `Voice ${idx}`;
     const saved = voice.registerVoice(id, voice.settings);
     $("pinnedVoicesWrap").hidden = false;
     $("preset").append(new Option(`${label} ([${id}])`, id));
@@ -3624,42 +3723,30 @@ async function main() {
     card.type = "button";
     card.className = "voice-card active";
     card.dataset.cardId = id;
-    card.innerHTML = voiceCardHtml(label, [`${Math.round(saved.pitchHz)} Hz`, saved.gender], saved.pitchHz);
+    card.innerHTML = voiceCardHtml("", [`[${id}]`], saved.pitchHz);
+    card.querySelector(".vc-name").textContent = label;
     card.title = `Use as [${id}] in dialogue and chorus`;
     card.onclick = () => {
       selection++;
-      clearStickySegment();
-      voice.configure(id);
-      baseSettingsSnapshot = structuredCloneSettings(voice.settings);
-      syncControls(id);
+      // A named preset alone would inherit the previous voice's seed, volume,
+      // variation and fold settings. Restore the entire pinned copy instead.
+      applyProfileObject(saved, label, id);
       $("profileStatus").textContent = `${label}. Use it as [${id}] in dialogue and chorus.`;
       scheduleAutoSpeak();
     };
     $("pinnedCards").append(card);
     baseSettingsSnapshot = structuredCloneSettings(saved);
-    highlightActiveCard(id);
+    syncControls(id);
 
-    // Add `[voice_N]` tag pill to Scripted Dialogue toolbar & Chorus voice selector!
-    const tagBtn = document.createElement("button");
-    tagBtn.type = "button";
-    tagBtn.className = "tag-pill";
-    tagBtn.dataset.tag = `[${id}] `;
-    tagBtn.textContent = id;
-    tagBtn.onclick = () => {
-      const ta = $("text");
-      const start = ta.selectionStart ?? ta.value.length;
-      const end = ta.selectionEnd ?? ta.value.length;
-      ta.value = ta.value.slice(0, start) + `[${id}] ` + ta.value.slice(end);
-      ta.focus();
-      ta.selectionStart = ta.selectionEnd = start + id.length + 3;
-      updateLivePhonetics();
-      updateApiSnippet();
-    };
-    $("scriptToolbar").append(tagBtn);
-
+    addVoiceTag("characterTags", id, label);
     SINGER_VOICE_OPTIONS.splice(1, 0, [id, `${label} [${id}]`]);
     renderChorusTracks();
     $("profileStatus").textContent = `Pinned as ${label}. Use it as [${id}] in dialogue and chorus.`;
+  }
+  $("pinVoiceBtn").onclick = () => pinVoice("");
+  $("pinCharacter").onsubmit = event => {
+    event.preventDefault();
+    pinVoice($("characterName").value.trim());
   };
   $("resetVoiceBtn").onclick = () => {
     selection++;
@@ -3693,6 +3780,7 @@ async function main() {
   $("folds").onchange = (e) => setFolds(e.target.checked);
   $("whisper").onchange = (e) => {
     voice.configure({ whisper: e.target.checked });
+    syncDesigner();
     markCustomCard();
     scheduleAutoSpeak();
   };
@@ -3785,11 +3873,15 @@ async function main() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   $("saveProfile").onclick = () => downloadSettings(voice.settings, "voice");
-  $("saveSetup").onclick = () => downloadSettings({
-    studioVersion: 1, voice: voice.settings,
-    speaker: trainedNames[activeCardId] || null,
-    model: $("overlaySelect").value, strength: Number($("modelStrength").value), bypassed,
-  }, "setup");
+  $("saveSetup").onclick = () => {
+    const name = $("characterName").value.trim() || (activeCardId.startsWith("voice_") ? baseLabel : "");
+    downloadSettings({
+      studioVersion: 1, voice: voice.settings,
+      speaker: name ? null : trainedNames[activeCardId] || null,
+      ...(name && { characterName: name }),
+      model: $("overlaySelect").value, strength: Number($("modelStrength").value), bypassed,
+    }, "setup");
+  };
 
   $("copyProfileBtn").onclick = async () => {
     const profile = voice.settings;
@@ -3805,6 +3897,10 @@ async function main() {
       const data = JSON.parse(await file.text());
       const setup = data.studioVersion === 1;
       if (setup) {
+        if (data.characterName !== undefined && (typeof data.characterName !== "string" ||
+            data.characterName.length > 32 || !data.characterName.trim())) {
+          throw new Error("Invalid character name.");
+        }
         if (!Array.from($("overlaySelect").options).some(o => o.value === data.model)) {
           throw new Error("This model is unavailable here. Try the hosted studio.");
         }
@@ -3821,6 +3917,7 @@ async function main() {
           $("overlaySelect").value = data.model;
           await loadOverlay();
         } else updateModel();
+        if (data.characterName) pinVoice(data.characterName.trim());
       }
       scheduleAutoSpeak();
     } catch (err) {

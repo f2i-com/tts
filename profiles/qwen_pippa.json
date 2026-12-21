@@ -1,5 +1,6 @@
 {
   "gender": "female",
+  "neuralCharacter": 4,
   "pitchHz": 229,
   "tractLengthCm": 13.72,
   "speed": 1.01,

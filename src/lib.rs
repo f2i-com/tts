@@ -1343,6 +1343,35 @@ mod tests {
     }
 
     #[test]
+    fn sentence_pauses_follow_the_spoken_length_and_pause_setting() {
+        let mut cfg = VoiceConfig::male();
+        cfg.variation = 0.;
+        let gap = |text: &str, cfg: &VoiceConfig| {
+            let plan = TTS::new(cfg.clone()).plan(text);
+            let timeline = timeline::build_timeline(&plan, cfg);
+            let mut gaps = (0., false);
+            // Work backwards from "Go" over only the preceding gap.
+            for s in timeline.segments.iter().rev()
+                .skip_while(|s| s.word != plan.word_count() as i32 - 1)
+                .skip_while(|s| s.word >= 0)
+                .take_while(|s| s.word < 0)
+            {
+                gaps.0 += s.s.dur;
+                gaps.1 |= s.s.ah > 0.;
+            }
+            gaps
+        };
+        let short = gap("Yes. Go.", &cfg);
+        let long = gap("When you hear the bell, yes. Go.", &cfg);
+        assert!(short.1 && long.1 && short.0 + 50. < long.0);
+        let reset = gap("When you hear the bell. Yes. Go.", &cfg);
+        assert_eq!(short, reset);
+        cfg.pauses = 0.3;
+        let quick = gap("Yes. Go.", &cfg);
+        assert!(!quick.1 && quick.0 < 0.35 * short.0);
+    }
+
+    #[test]
     fn variation_is_seeded_and_gentle() {
         let text = "The quick brown fox jumps over the lazy dog, and nobody seems to mind.";
         let take = |variation: f64, seed: u32| {

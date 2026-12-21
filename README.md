@@ -2,19 +2,37 @@
 
 **TTS** ([tts.computer](https://tts.computer)) is a human voice and singing synthesizer written in pure Rust and compiled to a **single self-contained WebAssembly file (`tts.wasm`)**.
 
-TTS turns English text, dialogue scripts, or notes and lyrics into 24 kHz audio. The physical synthesizer includes 114,992 bytes of shared weights. The eight [Qwen-trained voices](#pulse-variation-in-the-eight-voices) use a 3.57 MB overlay for speech. It needs no recordings or external runtime dependencies. Try the [Qwen-trained physical profiles](#qwen-trained-vocal-tract) for less than 1 KB per voice. Realistic neural speech on the client CPU ships as a single default **4.74 MiB (`4.97 MB`)** overlay (`overlays/neural.ttsn`) with both male and female voices plus 141 neural vocal sound effects. All modes run locally in Rust or WebAssembly without a GPU or synthesis server.
+TTS turns English text, dialogue scripts, or notes and lyrics into 24 kHz audio. [Voice Studio](https://tts.computer/) opens with Ryan using [neural speech](overlays/neural.ttsn). [Design your own characters](#design-a-neural-character) with a shared model under 5 MB including 141 vocal effects. You can also open the [trained vocal tract](https://tts.computer/?model=tract) directly. Both modes run locally on CPU.
 
 - **Single-file self-contained `tts.wasm`** (~2.24 MB raw, ~850 KB gzipped) — **0 external WASM imports**, with the complete JavaScript `TTS` SDK baked directly inside `tts.wasm` itself (grab it from [GitHub Releases](https://github.com/f2i-com/tts/releases))
-- **Single compact neural overlay (`4.74 MiB`)** covering both male and female voices plus 141 vocal sound effects ([details](#optional-neural-voice--sfx-overlay-neuralttsn)), or **4.30 MiB** speech-only (`neural-speech.ttsn`) — **4.30 / 4.38 blind UTMOS** at **21.5× real time** on client CPU (`33 ms` load, `16.4 MiB` WASM RAM). The 185 KB Bark polish overlays (`male.ttso` / `female.ttso`) and 3.57 MB Qwen physical tract overlay (`tract.ttso`) are also available for physical speech.
+- **Studio default neural overlay (`4.74 MiB`)** covering both male and female voices plus 141 vocal sound effects ([details](#optional-neural-voice--sfx-overlay-neuralttsn)), or **4.30 MiB** speech-only (`neural-speech.ttsn`). The 185 KB Bark polish overlays (`male.ttso` / `female.ttso`) and 3.57 MB Qwen physical tract overlay (`tract.ttso`) are also available for physical speech.
 - **~400–500× faster than real time** in pure physical vocal-tract mode; outputs 24 kHz mono PCM or ready-to-save 16-bit WAV
 - **Dynamic voice creation & reuse** (`TTS.randomVoice()`, `voice.randomize()`, `voice.registerVoice()`) — lock any parameters, randomize the rest within human anatomy, and reuse the voice across dialogue and song
 - **Multi-voice scripted dialogue & singing** (`voice.speakScript()`, `voice.sing()`, `voice.singChorus()`) — inline speed, pitch, emotion styles, whispers, breaths, solo melodies, and 4-part harmonies
 - **53 vocal sounds, ten of them kinds of laughter** (`[laugh]`, `[giggle]`, `[sigh]`, `[gasp]`, `[cough]`, `[hmm]`, `[uh-huh]`, `[shh]`, `[whistle]` …, or `voice.sound("laugh")`) — performed physically by the vocal tract by default, or rendered through **141 voice-matched neural SFX blueprints** when `neural.ttsn` is loaded; each for as long as you ask (`[laugh=3s]`), and a voice can laugh *while* it speaks (`[laughing]`, or the `laughter` setting)
 - **200 Hz lip-sync visemes, F0–F3 acoustics, and word/phoneme timings** included with every utterance — locked 1:1 to exact neural token durations and real SFX audio energy when `neural.ttsn` is loaded
 
-## Audio Demos (`4.74 MiB` `neural.ttsn` on CPU)
+## Listen to the voices
 
-Unedited 24 kHz WAV files rendered directly by the pure-Rust engine using the single **`4.74 MiB`** (`4,969,816` bytes) `overlays/neural.ttsn` model on CPU (no GPU, no post-processing):
+[Hear Rowan, Theo, June and Nell in The Last Train](demo/audio/The-Last-Train-Neural.mp3). All four use the same neural model. [Make your own character](#design-a-neural-character) or [compare longer readings by Ryan and Serena](demo/audio/Neural-Rhythm-comparison.mp3). Each voice reads the same sentence twice at matched loudness. The updated readings start at 0:09 and 0:28.
+
+[Hear Serena's word transitions and sustained vowels](demo/audio/Serena-Flow-comparison.mp3). Each passage plays twice at matched loudness, previous compact voice first. The updated readings start at 0:08 and 0:25. Listen for “getting off the bus” and “on the arm of my chair”.
+
+[Hear Serena's updated rhythm](demo/audio/Serena-Rhythm-comparison.mp3). The previous compact player reads each passage first, then the new one reads it at matched loudness. The updated readings begin at 0:08 and 0:26. Listen for “before breakfast” in the orchard sentence and “the next morning” in the glove story.
+
+[Compare Serena in connected speech](demo/audio/Serena-Connected-comparison.mp3). The previous and updated compact voices read the same sentence and short story at matched loudness. The new readings begin at 0:07 and 0:24. Listen to “leave the key” and “back home” in the first sentence, then “lake” and “feeding” in the story.
+
+[Compare sustained vowels in compact Serena](demo/audio/Serena-Vowels-comparison.mp3). Each passage plays twice at matched loudness, with the updated version starting at 0:06 and 0:20. Listen for the ends of “sea”, “moon”, “sky” and “blue”.
+
+[Hear the Serena clarity comparison](demo/audio/Serena-Clarity-comparison.mp3). The harbour and scarf passages each play twice at matched loudness with Tract+ at 38%. The updated versions begin at 0:07 and 0:25.
+
+[Listen to Serena reading a long sentence and a paragraph](demo/audio/Serena-Long-Form-comparison.mp3). Each passage plays twice at matched volume, with the [new phrasing](#phrasing-in-longer-sentences) second. The new readings start at 0:08 and 0:29.
+
+For the preceding training round, compare [the original and updated vocal tract](demo/audio/Tract-Transfer-comparison.mp3) and [the original and updated neural voices](demo/audio/Neural-Prosody-comparison.mp3). Each MP3 plays the same line twice, v1.6.0 first, then repeats the comparison with a second speaker. The clips are matched for loudness.
+
+### Original v1.6.0 neural demos
+
+These original 24 kHz WAVs and scores are from the v1.6.0 release, before the [latest prosody training](#neural-prosody-update).
 
 | Sample | Voice & Content | Duration | Unseen UTMOS | Listen / Download |
 |---|---|---:|---:|---|
@@ -22,13 +40,20 @@ Unedited 24 kHz WAV files rendered directly by the pure-Rust engine using the si
 | **Female speech** | *"Good morning! Honestly, I can't believe how realistic a five megabyte voice model can sound right on your CPU. Shall we take a walk down to the bakery?"* | 8.47 s | **4.47** | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_female_5mb.wav) · [Repo](demo/audio/demo_female_5mb.wav) |
 | **Two-speaker dialogue + laughter** | Male & female conversation with inline `[chuckle]` and `[laugh]` vocal SFX | 16.96 s | — | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_dialogue_5mb.wav) · [Repo](demo/audio/demo_dialogue_5mb.wav) |
 
-### What's New in v1.6.0
+### What's new in v1.7.0
 
-- **Single Default `4.74 MiB` (`4.97 MB`) Neural Voice + 141 SFX Overlay.** Replaced the previous dual `6.88 MiB` compact and `9.51 MiB` full files with one sub-5 MB `overlays/neural.ttsn` (`4,969,816` bytes incl. all 141 vocal SFX; `4,505,069` bytes / `4.30 MiB` speech-only) designed for fast client-side browser downloads.
+- [Voice Studio](https://tts.computer/) starts in neural mode online and offline. The hosted app downloads the selected model only. JavaScript and Rust callers still control when to load model data.
+- [Compare longer readings](demo/audio/Neural-Phrase-Join.mp3) with smoother phrase breaks and learned timing, pitch and emphasis. The complete neural model uses 4,992,206 bytes including effects and embedded weights.
+- [Hear four custom voices](demo/audio/The-Last-Train-Neural.mp3). Change the timbre, speaker blend, weight and brightness, pin a character for dialogue, or save its setup.
+- [Compact offline speech](#compact-offline-speech) fits eight physical voices and the player into a single HTML file under 600 KB.
+
+### v1.6.0 release notes
+
+- **Single neural overlay.** The v1.6.0 file contained 4,969,816 bytes including the 141 effects and 4,505,069 bytes for speech alone.
 - **Higher Realism Than the Old 10 MB Model.** Trained on an expanded **3,691-clip** UTMOS-curated studio corpus (`mean training UTMOS 4.444`), pairing a consonant-focused `dim=192`, `post_dim=128×4` QAT acoustic network (`1.62 MB`) with an end-to-end co-adapted `L=8, mlp=576` full-parameter STE `INT4_g32` `Vocos-24kHz` vocoder (`2.89 MB`). Reaches **4.30 / 4.38** unseen blind UTMOS (**4.34 avg**, beating the removed 9.51 MiB model's 4.32 and 6.88 MiB compact model's 4.21), **4.42 / 4.31** blind SQUIM, **4.2% / 4.2%** blind WER, and **3.86% / 4.04%** blind PER.
 - **Faster & Lighter on Client CPU (WASM SIMD128).** Loads in **33.4 ms**, renders speech at **21.49× real time** (laughs at **29.30× RT**), and uses just **14.13 MiB** WASM memory after load (`16.38 MiB` after rendering).
 - **Smoother Expressive Male Intonation.** Added a symmetric upper-pitch soft-knee (`src/neural.rs`) for the male voice, eliminating expressive falsetto spikes (`231–271 Hz`) and lifting unseen male style naturalness by `+0.11` UTMOS.
-- **Default Neural Web Studio & Qwen Physical Tract Modes.** The web demo now defaults to **Neural (4.7 MiB)** over HTTP while preserving the pure DSP vocal-tract mode and the Qwen-trained 8-voice physical tract mode (`overlays/tract.ttso`) for zero-network / offline use.
+- **Web Studio modes.** The v1.6.0 release selected neural speech over HTTP.
 
 ### v1.5 & Compact CPU engine notes
 
@@ -146,7 +171,19 @@ fs.writeFileSync("hello.wav", voice.speakWav("Hello from Node!"));
 
 ## Qwen-trained vocal tract
 
-Open [Voice Studio](demo/index.html) after `npm run build` or `npm run build:tract`. The file works directly from disk with the generated `pkg/studio.js` bundle. Use `npm run demo` for the hosted version with additional optional models. Both start on Ryan at 38% overlay strength. Select **Night train** for an eight-character conversation. **Bypass** turns off the overlay. The trained pulse remains active while tract detail and expressiveness are positive and the equation pulse is selected.
+### Compact offline speech
+
+Run `npm run build:compact` with the Rust `wasm32-unknown-unknown` target and Binaryen's `wasm-opt` on your path. Open **`pkg/tract-compact.html`** directly from disk. It includes all eight voice presets, the full pronunciation tables, pitch, speed, tract length, tract detail and WAV export. The build rejects files of 600,000 bytes or more. No model downloads are needed.
+
+The compact build exports only the speech interface. It stores the pronunciation tables in a compressed form and restores them byte for byte on startup. This build measured **597,536 bytes** for the complete HTML file, including all eight voices. The file uses Windows-1252 for binary data. Preserve its bytes if you copy it or serve it over HTTP, and use `Content-Type: text/html; charset=windows-1252`. The separate `pkg/tract-compact.wasm` is the unpacked speech module for use with [renderCompact](tools/compact.mjs).
+
+Run `npm run build:wasm` and `python tests/compact_player.py` to compare compact PCM and exported WAVs with the regular SDK using the same profiles without an overlay. Use the full SDK for scripts, singing or optional models.
+
+### Full controls and optional models
+
+Run `npm run build:tract` and open **`pkg/tract-plus.html`** for the self-contained physical voices. To try the optional model offline, click **Load neural voice…** and choose [neural.ttsn](overlays/neural.ttsn). **Return to vocal tract** restores the physical voice and settings. No files are uploaded.
+
+For more controls, open [Voice Studio](demo/index.html) after building, or run `npm run demo` for the hosted version. Both start on Ryan with **Neural**. Choose **Trained vocal tract** or open [the tract view](https://tts.computer/?model=tract) for the physical voices at 38% overlay strength. Choose **Night train** for an eight-character conversation. **Bypass** turns off the overlay.
 
 The **Long vowels** example makes it easy to compare the sound of “afternoon”, “blue” and “sea”. Turn on **Hear each change** for automatic playback while editing.
 
@@ -205,9 +242,9 @@ Each 5 ms frame contains jaw, tongue, lip and velum positions plus energy. Use t
 
 ### Shared vocal tract model under 5 MB
 
-The hosted demo defaults to **Tract + trained model**. All eight characters share [tract.ttso](overlays/tract.ttso) (3,570,832 bytes) and [fourteen embedded weight files](tools/voice_weights.json) (114,992 bytes). Together these total **3,685,824 bytes**. Including all eight JSON presets brings this to **3,691,753 bytes**. The build checks that the learned weights stay under 5 MB. The WASM executable and player also contribute to the download.
+All eight characters share [tract.ttso](overlays/tract.ttso) (3,570,832 bytes) and [21 embedded weight files](tools/voice_weights.json) (126,725 bytes). Together these total **3,697,557 bytes**. Including all eight JSON presets brings this to **3,703,648 bytes**. The build also checks that the entire offline player stays below 5,000,000 bytes.
 
-Run `npm run build:tract` and open `pkg/tract-plus.html` to compare voices offline. The complete file is about 4.90 MB including the engine, controls and eight profiles. **Play without overlay** uses the same profile with the built-in controllers, neural pulse and filter. The lighter `pkg/tract.html` is still available.
+Run `npm run build:tract` and open `pkg/tract-plus.html` to compare voices offline. The complete file is about 4.81 MB including the engine, controls and eight profiles. **Play without overlay** uses the same profile with the built-in controllers, neural pulse and filter. The lighter `pkg/tract.html` is still available.
 
 ```js
 const profile = await fetch("./profiles/qwen_female.json").then(r => r.json());
@@ -232,6 +269,271 @@ python tools/fit_excitation.py recordings target/overlay target/overlay/voice.tt
 ```
 
 Use a fresh working directory. Each trainer supports `--refit` to reuse its own cached measurements for unchanged data. The first writes the v2 checkpoint `target/overlay/tract.ttso`. The second writes the shared v4 model `target/overlay/voice.ttso`. Pass `--steps 0` to skip perceptual training. Load the v4 file directly or copy it to `overlays/tract.ttso` and rebuild the demo.
+
+#### Word transitions and vowel tone in compact Serena
+
+Serena keeps voicing through “in the”, shares the hiss in “is still” and softens the release of the final T in “it was”. On either side of a word boundary the tract gradually changes its resonance over 45 ms. Pauses stop the transition. Each vowel also has a different response at its beginning and end, depending on stress.
+
+The [fit](tools/fit_word_joins.py) used 550 paired readings, with neural Serena as the reference for timing and tone and Tract+ as an additional reference on the physical voice's clock. We selected step 320 of a 480-step schedule. The resulting changes to `connected.bin` and the two new tables (`flow.bin`, 2,336 bytes, and `joins.bin`, 162 bytes) run locally. The physical vocal tract generates all the speech without loading either overlay. The controls apply to expressive trained female speech. The filter follows the tract detail setting.
+
+The comparison uses [56 new readings](tests/serena_joins.json), [60 paragraphs](tests/serena_paragraphs.json) and [72 sentences](tests/serena_sentences.json). All 188 were outside this fit. The analysis compares 4,788 uninterrupted word transitions and 1,862 vowels lasting at least 120 ms in both physical builds and 75 ms in the neural reference.
+
+| Mean absolute difference from neural Serena | Previous | Updated |
+|---|---:|---:|
+| Word duration | 36.2 ms | 34.1 ms |
+| Level changes around word boundaries | 5.40 dB | 5.19 dB |
+| Spectral shape around word boundaries | 6.49 dB | 6.26 dB |
+| Spectral shape of long vowels | 3.24 dB | 3.16 dB |
+| Level of long vowels | 3.75 dB | 3.65 dB |
+
+Whisper small made 18 word errors in 5,349 words in each build. Wav2Vec2 errors fell from 300 to 260, though that recognizer also guided training. Two automated naturalness scores went down slightly, UTMOS from 4.13 to 4.09 and SQUIM from 4.90 to 4.85. The acoustic changes are measurable, but listener preference is still open. [Hear the paired readings](demo/audio/Serena-Flow-comparison.mp3).
+
+To repeat the comparison, keep the earlier SDK and its matching profiles. Run each check on the desired prompt file. The first command measures changes across words and the second measures long vowels.
+
+```sh
+python tools/check_serena_vowels.py --before before/tts.wasm --before-profiles before/profiles --prompts tests/serena_joins.json --joins
+python tools/check_serena_vowels.py --before before/tts.wasm --before-profiles before/profiles --prompts tests/serena_joins.json
+```
+
+For a new fit, supply a JSON array of English sentences and the original filter table from the same build as the input SDK. Install the dependencies used by the connected speech trainer. Copy all three output tables together into `src/render/` before rebuilding.
+
+```sh
+python tools/fit_word_joins.py prompts.json target/joins --wasm before/tts.wasm --profiles before/profiles --previous before/connected.bin
+```
+
+#### Rhythm and sustained pitch in compact Serena
+
+The [rhythm controller](src/render/cadence.rs) changes how long each sound lasts, using its neighbours, syllable stress and position in the sentence. It gives early stressed vowels more time to reach their pitch peak, then shapes pitch at 15%, 50% and 85% through each vowel. Changes blend across voiced sounds and stop at pauses. The controller preserves stop bursts and runs only on trained female speech with articulation and expression enabled. Whisper bypasses it. The new 927-byte table and the revised 4,080-byte vowel table work offline without either overlay.
+
+The [two-pass fit](tools/fit_syllable_rhythm.py) measured 19,475 sounds in 550 paired readings, then adjusted tone and level on 4,086 sustained vowels after retiming. The Serena profile and both optional overlays stayed unchanged.
+
+The [60 new paragraphs](tests/serena_paragraphs.json) were reserved until after tuning. They contain 2,289 words. The comparison used the same 770 long vowels in both builds, each at least 120 ms in both physical readings and 75 ms in the neural reference. Pitch was measured from the audio at eight positions, keeping only positions with a clear pitch in all three readings.
+
+| Mean absolute difference from neural | Previous | Updated |
+|---|---:|---:|
+| Word duration | 40.4 ms | 36.3 ms |
+| Vowel duration | 23.7 ms | 20.1 ms |
+| Pitch on long vowels | 1.98 semitones | 1.69 semitones |
+| Spectral shape on long vowels | 3.28 dB | 3.18 dB |
+
+Whisper small made five word errors in each version of the paragraph set. UTMOS fell from 4.197 to 4.158 and SQUIM from 4.917 to 4.888. The physical reading still averaged 10.74 seconds per passage against 9.60 seconds for the neural voice. Across the broader 463 readings, including development material, Whisper errors fell from 120 to 109 and Wav2Vec2 errors rose from 463 to 483. These automatic comparisons do not establish listener preference.
+
+After building the SDK, compare the current and saved builds on the same passages with
+
+```sh
+python tools/check_serena_vowels.py --before before/tts.wasm --before-profiles before/profiles --prompts tests/serena_paragraphs.json
+```
+
+To train on new text, supply a JSON list of sentences and a frozen SDK and profiles from before the rhythm update. Build the plan exporter and fit the timing and pitch table first.
+
+```sh
+cargo build --release --features dev-hooks --example conversation
+python tools/fit_syllable_rhythm.py prompts.json target/cadence.bin --wasm before/tts.wasm --profiles before/profiles
+```
+
+For the second pass, use the new cadence table in a build with the preceding vowel table. Save that build as `retimed/tts.wasm` and keep a copy of the preceding table at `before/vowel.bin`.
+
+```sh
+python tools/fit_syllable_rhythm.py prompts.json target/vowel.bin --wasm retimed/tts.wasm --profiles before/profiles --previous-vowels before/vowel.bin
+```
+
+#### Connected speech in compact Serena
+
+Serena adjusts the tone at the beginning, middle and end of each sound according to its neighbours within 30 ms. The [existing tract filter](src/render/tract_filter.rs) reads a 3,280-byte table of signed corrections for 41 phones in 16 frequency bands. This applies to trained female speech with articulation settings, expression and tract detail enabled. Whisper bypasses it. Longer vowels also change colour more through the vowel and taper in level toward the following consonant. The speaker profile, pitch plan and word durations stayed fixed.
+
+The [trainer](tools/fit_connected_speech.py) uses an approximation of the changing filter, including the crossfade between successive responses. This follows the approach of training through signal processing in [DDSP](https://github.com/magenta/ddsp) and the treatment of filter transitions in [GOLF](https://www.isca-archive.org/interspeech_2024/yu24b_interspeech.html). It uses phone-aligned neural spectra, timing-matched Tract+ spectra and speech features, and a transcription loss. Only the small table goes into the player. [GlottDNN's pulse windows](https://aalto-speech.github.io/GlottDNN/vocoder_config/) also suggested smoothing the edges of the pulse variation. [VocalTractLab's fricative work](https://www.vocaltractlab.de/publications/birkholz-2014-issp.pdf#page=3) informed the separate treatment of airflow and voicing at quiet /v/ and /ð/ endings.
+
+To fit another table, build the SDK and use a frozen engine and profiles from **before** the connected-speech changes, with the preceding vowel fit in place. Supply a JSON list of English sentences. Training uses PyTorch, torchaudio, Transformers, Wav2Vec2 and WavLM. The two overlay paths default to the local files in `overlays/`.
+
+```sh
+python tools/fit_connected_speech.py prompts.json target/connected.bin --wasm before/tts.wasm --profiles before/profiles
+```
+
+The local fit used a pool of 550 prompts. The comparison covered 403 different readings outside that pool with both overlays disabled. Of those, 72 longer sentences were reserved until after tuning. The compact player's output matched the 403 evaluated WAVs byte for byte.
+
+| Measure | Previous | Updated |
+|---|---:|---:|
+| Whisper small word errors across 5,452 words | 138 | 115 |
+| Independent phone recognition errors across 18,041 phones | 1,094 | 946 |
+| Mean absolute spectral difference from neural, 2,141 long vowels | 3.73 dB | 3.35 dB |
+| Median level drop across a vowel (neural 4.75 dB) | 2.05 dB | 3.23 dB |
+| UTMOS / SQUIM predictions | 4.082 / 4.817 | 4.175 / 4.774 |
+
+The vowel comparison uses eight positions in each vowel and 21 smoothed frequency bands after level normalization. It includes vowels lasting at least 120 ms in the tract and 75 ms in the reference. The pitch difference stayed close to 2.06 semitones. On the 72 reserved sentences, phone recognition errors fell from 274 to 216 and Whisper errors from six to four in 1,613 words. On the 60 shorter vowel prompts, Whisper errors rose from six to nine. Wav2Vec2 word errors fell from 517 to 349 overall, but the same recognizer contributed to training. These are automatic checks. The two predicted quality scores disagree, so [listen to the comparison](demo/audio/Serena-Connected-comparison.mp3) to judge naturalness.
+
+Run `python tools/check_serena_vowels.py` after building the SDK to repeat the acoustic comparison on the [72 sentences](tests/serena_sentences.json). With the same neural overlay, this produced 569 vowel pairs. Spectral error fell from 3.744 to 3.369 dB and the median level drop rose from 2.006 to 3.126 dB. Pass `--wasm` and `--profiles` to check a saved build. Keep these sentences out of future training data.
+
+#### Sustained vowels in compact Serena
+
+The [physical renderer](src/render/vowel.rs) now adjusts pressure, fold contact, breath noise and resonance over the course of longer vowels. It interpolates between five positions and tapers both ends. A vowel can lead into a closed or quiet sound, another voiced sound, or a nasal consonant. Trained female profiles with articulation settings use the adjustment above 105 ms, reaching full strength at 175 ms. Whisper, zero expression and zero tract detail bypass it. Serena also uses a 4% lower fifth resonance. Word durations and the pitch contour stay as before.
+
+The design draws on [Pink Trombone's glottal controls](https://github.com/asmecher/voxhumana/blob/master/Pink%20Trombone.html), [VocalTractLab's timed gestures](https://vocaltractlab.de/download-vocaltractlab/VTL2.2-Manual.pdf#page=18) and [Praat's KlattGrid](https://www.fon.hum.uva.nl/praat/manual/KlattGrid.html). The existing synthesizer still generates the audio. The compact player includes no recordings or external voice models.
+
+The [trainer](tools/fit_vowel_gesture.py) measured 3,976 aligned vowel pairs from 550 sentences. The packed 4,080 bytes hold 16 vowels × 3 following sound classes × 5 positions × 17 signed corrections. To fit new data, supply a JSON list of training sentences and the physical engine and profiles **before** this adjustment, along with the matching neural teacher. Build `pkg/tts.js` first.
+
+```sh
+python tools/fit_vowel_gesture.py prompts.json target/vowel.bin --wasm before/tts.wasm --profiles before/profiles --teacher overlays/neural.ttsn
+```
+
+The local evaluation covered 331 distinct readings outside that fit. It used the previous 271 readings plus 60 vowel-focused prompts. Among 1,572 vowels lasting at least 120 ms in the physical voice and 75 ms in the reference, the mean absolute difference in spectral shape fell from **4.15 to 3.73 dB**. This compares 20 smoothed frequency bands at eight positions per vowel after removing overall level. The median drop in level across those positions increased from 1.66 to 2.08 dB. The neural voice dropped 4.70 dB.
+
+The change in overall quality is less clear. UTMOS moved from 4.107 to 4.099 and SQUIM from 4.759 to 4.782. Automatic transcription errors rose from 370 to 374 in 3,839 words. These measurements compare physical voices with overlays off. [Listen to the comparison](demo/audio/Serena-Vowels-comparison.mp3) to judge the sound.
+
+#### Serena clarity comparison
+
+The [Serena preset](profiles/qwen_female.json) now uses a 187 Hz starting pitch, a little more expression, 12% tract detail and a 1% reduction in the third and fourth resonances. It keeps the fitted phone timing and pitch adjustments while removing the extra vowel gain and onset offsets. The female voice now eases into words at certain voiced joins over 14 ms. The planner keeps a distinct “or” after “hour” and at clause starts.
+
+The [frame generator](src/frames.rs) now lets the lips move while the tongue holds a sibilant. Both noise peaks move as the lips round for “Sue” or relax at the end of “goose”. The same gesture drives the lip animation and stops at a pause. This is a small approximation of overlapping [articulatory gestures in VocalTractLab](https://vocaltractlab.de/index.php?page=vocaltractlab-features) and the [effect of lip rounding on fricatives](https://www.lsadc.org/Files/Language/Language%202018/94.4_09Beddor.pdf). The existing resonators still generate the sound.
+
+These local comparisons used the same 154 readings as the phrasing test below plus 117 additional readings. Each row compares the previous physical Serena with the updated one. Tract+ used the same shared overlay at 38% in both runs. WavLM similarity is the cosine between mean speaker embeddings and the optional neural female voice on the same text.
+
+| Mode | Word errors on 1,945 words | Word errors on 1,361 additional words | UTMOS on 271 readings | WavLM similarity on additional readings |
+| --- | ---: | ---: | ---: | ---: |
+| Physical only | 200 → 189 | 150 → 146 | 4.051 → 4.100 | 0.849 → 0.859 |
+| Tract+ | 101 → 95 | 102 → 95 | 4.262 → 4.295 | 0.939 → 0.941 |
+| Neural reference | 58 | 34 | 4.343 | 1.000 |
+
+These are automated estimates. The changes were modest and the quality estimators disagreed. SQUIM fell from 4.808 to 4.793 for physical speech and 4.606 to 4.555 for Tract+. Average playback time increased from 3.66 to 3.76 seconds, compared with 3.36 seconds for the neural reference. [Listen to the paired readings](demo/audio/Serena-Clarity-comparison.mp3) to judge the trade-off.
+
+The optional `--clarity` loss in [fit_refiner.py](tools/fit_refiner.py) uses aligned speech features to distinguish different speech sounds within one recording. It requires perceptual training. Trial weights did not consistently improve the results, so this comparison retains the previous trained overlay.
+
+#### Phrasing in longer sentences
+
+The [phrasing fit](tools/fit_phrasing.py) paired 1,249 prompts read by the previous physical Serena and Ryan with the optional neural voices. It used 13,698 words and 437 comma pauses per voice. The 784-byte table in [the physical renderer](src/render/conversation.rs) adjusts vowel and consonant durations separately, the pause at an internal comma, pitch at three points in each word and voiced level. The fold source and vocal tract still generate the audio. The neural model is only needed to train or compare voices.
+
+The effect fades in from seven to twelve words and applies across connected clauses. Short standalone replies keep their earlier phrasing. Flat delivery, whisper and profiles without articulation settings skip this table. The revised Serena and Ryan profiles also change the sound of short lines. Serena has less breath noise and room sound, with a slightly quicker pace. Ryan speaks in a slightly higher register. Both use less of the built-in tract filter with the same shared overlay at 38%.
+
+The comparison below uses 130 CMU Arctic lines of at least ten words and 24 new conversational passages, excluded from this phrasing fit. Timing is the mean absolute difference from the optional neural voice between the first word's start and the last word's end. UTMOS and SQUIM estimate naturalness automatically. Neither measures listener preference.
+
+| 154 readings per voice | Timing gap | UTMOS | SQUIM | Transcription errors in 1,945 words |
+| --- | ---: | ---: | ---: | ---: |
+| Serena, previous → updated | 407 → 258 ms | 4.158 → 4.256 | 4.549 → 4.621 | 97 → 101 |
+| Ryan, previous → updated | 208 → 210 ms | 4.022 → 4.092 | 4.088 → 4.116 | 94 → 103 |
+
+Serena's mean word duration error fell from 46 to 40 ms. The neural female reference scored 4.360 UTMOS and had 58 transcription errors. Recognition on longer readings is still a weakness. On the separate 706 shorter validation clips across all eight presets, errors fell from 134 to 124 in 4,759 words and UTMOS rose from 4.047 to 4.070.
+
+To repeat the fit, use the previous physical engine, profiles and overlay alongside the updated neural model. Pass a JSON array of training prompts, keeping evaluation text in a separate file. The local fit used conversational material, joined clauses and sentences from the first 300 CMU Arctic lines. The exporter uses the same planner cues as the player.
+
+```sh
+cargo build --release --features dev-hooks --example conversation
+python tools/fit_phrasing.py training.json target/phrasing.bin \
+  --wasm previous/tts.wasm --profiles previous/profiles \
+  --tract previous/tract.ttso --teacher overlays/neural.ttsn
+```
+
+After evaluating the output, install it as `src/render/phrasing.bin` and run `npm run build:tract`. Use the engine from before the phrasing update when collecting examples. The trainer fits the difference still present in those examples.
+
+#### Learning speech timing and tone from the neural voice
+
+The starting point was the physical engine, profiles, pulse texture and shared model from [v1.6.0](https://github.com/f2i-com/tts/tree/5ec32b80518dd862e5a250afff63c87ffde0f25a). The original neural voice provided examples during training. The physical player still generates speech with its own vocal folds and tract.
+
+For 368 sentences we paired Ryan, Serena and two rotating characters with neural readings of the same text. The [preparation tool](tools/prepare_neural_teacher.py) aligns each pair by phoneme and accounts for the 25 ms offset between the two renderers' acoustic transitions. The [refiner](tools/fit_refiner.py) learns how the spectrum and relative strength of harmonics change through a vowel. A separate [164-byte timing table](tools/fit_neural_timing.py) adjusts durations for expressive profiles with articulation settings, including a separate estimate for the last sound. It limits corrections to stops and final consonants. These adjustments happen before the engine computes word, phoneme and lip timings.
+
+On 92 reserved sentences read by Ryan and Serena, the mean absolute difference from the neural reference fell from 30.1 to 26.5 ms per phoneme. The mean absolute duration difference per recording fell from 377 to 310 ms. After alignment and level matching, the mean absolute difference in frequency-band level fell from 7.12 to 6.53 dB.
+
+| Development comparison with v1.6.0 at 38% strength | UTMOS before → after | Transcription errors before → after | Words |
+| --- | ---: | ---: | ---: |
+| 706 validation clips, eight voices | 3.987 → 4.047 | 136 → 134 | 4,759 |
+| 336 multi-sentence clips, eight voices | 4.030 → 4.091 | 71 → 57 | 3,272 |
+| 200 longer CMU Arctic readings, Ryan and Serena | 3.996 → 4.064 | 146 → 135 | 2,346 |
+
+The automatic scores disagree on some recordings. On the longer passages, SQUIM improved for Ryan (4.02 → 4.11) and dropped for Serena (4.93 → 4.49). These tests helped select the checkpoint. They measure estimated speech quality and transcription errors. Listener preference is still untested.
+
+To reproduce the fit, put the v1.6.0 WASM, both original overlays and the matching floating-point [cycles-v6.pt checkpoint](#pulse-variation-in-the-eight-voices) in `original/`. The six local prompt lists contain 460 distinct lines in total. Each fifth line is held out. The training inputs and checkpoints are separate from the player.
+
+```sh
+python tools/pack_tract.py original/tract.ttso target/transfer/v5.ttso --v5
+python tools/prepare_neural_teacher.py target/transfer recordings/cast{53,54,55,56,57,58}/lines.json \
+  --wasm original/tts.wasm --tract target/transfer/v5.ttso --teacher original/neural.ttsn
+python tools/fit_neural_timing.py target/transfer/pairs target/transfer/refs target/transfer/timing.bin --amount .20
+python tools/fit_refiner.py target/transfer/v5.ttso target/transfer/bridge.ttso --rendered target/transfer \
+  --pair target/transfer/pairs target/transfer/refs --resume original/cycles-v6.pt \
+  --packed --holds --detail --steps 1450 --save 360 830 --batch 14 --seed 6402 --lr .000082 \
+  --perceptual 1.12 --preserve 1.85 --style 5.9 --penalty .12 --texture .018 --motion .45 \
+  --match-extent --contrast .64 --joins .20 --harmonics .9 --harmonic-motion .48 \
+  --critic 1.25 --transitions --mix .51 --calibrate .32 .80 .76 .48 .08
+```
+
+The selected files are `target/transfer/bridge.ttso` for `overlays/tract.ttso` and `target/transfer/timing.bin` for `src/render/timing.bin`. Keep the v1.6.0 `src/render/texture.bin`. Run `npm run build:tract` and `python tests/tract_player.py` to check the rebuilt players.
+
+#### Short replies and connected speech
+
+The next two sections document earlier experiments. The current engine retains the short-reply, closure and peak handling changes. The sample scenes use the earlier experimental weights.
+
+In [The Last Biscuit](demo/audio/The-Last-Biscuit-comparison.mp3), listen to Serena's “What?” at 6.4 and 9.7 seconds. A single question word now rises like an echo question. A full “What did he do?” keeps its falling contour. Short replies leave a shorter, quieter breath before the next sentence. The pause grows with the number of syllables spoken since the previous sentence boundary, including words before a comma.
+
+In “like to” and “first time”, the tongue can move to the next consonant while the airway is still closed. The timing model used to stretch the first closure back to a full stop. The [timeline](src/timeline.rs) now shortens that closure without cutting off the following release. Word, phone and mouth timings follow the same change.
+
+The [refiner trainer](tools/fit_refiner.py) can now judge how speech changes into and out of each frame. It measures both changes inside each recording so differences in pace between recordings don't become the training signal. This extra network runs only during training. The physical tract and the existing two refinement stages still produce the audio.
+
+Across the eight presets, the gap after “What?” in Serena's line averaged 426 ms before and 252 ms after. The /k/ in “I like to read” went from 96 to 66 ms. A faster word timing fit was also tested. The player retains the previous word controller, which gave clearer dialogue in the comparison.
+
+The table compares this pass with [the vowel fit](#following-pitch-through-vowels) at 38% overlay strength. Each error count is the sum of substitutions, deletions and insertions from automatic transcription.
+
+| Readings | Words | Errors before → after | UTMOS before → after |
+| --- | ---: | ---: | ---: |
+| 706 validation clips, eight voices | 4,759 | 131 → 132 | 4.002 → 4.003 |
+| 336 multi-sentence clips, eight voices | 3,272 | 67 → 66 | 4.047 → 4.040 |
+| 200 longer CMU Arctic readings, Ryan and Serena | 2,346 | 155 → 147 | 4.010 → 4.006 |
+
+These are development comparisons. The recordings include lines used to compare candidates and investigate pronunciation errors. The average automatic naturalness estimate was nearly unchanged, from 4.015 to 4.013. Listener preference has not been measured.
+
+To repeat the refinement, start with the floating-point `target/voice.pt`, `target/tract-v5.ttso` and six sets of v5 renders from [the vowel fit](#following-pitch-through-vowels). The selected checkpoint is `target/transitions.450.ttso`. Keep the full schedule when retraining because it sets the learning rate at each step.
+
+```sh
+set --
+for n in 53 54 55 56 57 58; do
+  set -- "$@" --pair target/data$n recordings/cast$n
+done
+python tools/fit_refiner.py target/tract-v5.ttso target/transitions.ttso --rendered target "$@" \
+  --resume target/voice.pt --packed --holds --detail --steps 1250 --save 450 850 --batch 14 --seed 6301 \
+  --lr .000055 --perceptual 1.12 --preserve 1.85 --style 6.8 --penalty .11 --texture .012 \
+  --motion .48 --match-extent --contrast .64 --joins .25 --harmonics .93 --critic 1.6 --transitions \
+  --mix .51 --calibrate .18 .81 .72 .39 .05
+```
+
+The earlier comparison used `target/transitions.450.ttso` in place of `overlays/tract.ttso`.
+
+#### Following pitch through vowels
+
+[Hear The Race Home](demo/audio/The-Race-Home.mp3) or [compare it with the preceding version](demo/audio/The-Race-Home-comparison.mp3).
+
+The [texture trainer](tools/fit_texture.py) now has a `--cycles` option. It follows four periods of the voice at a time, so a pitch glide moves the analysis window with the harmonics. This helps separate the sound of fold closure from airflow noise. The fit used 574,132 voiced frames from 2,799 paired Qwen3-TTS readings across the eight characters. The controller still occupies 4,352 bytes. The physical oscillator and tract generate the waveform. The last v6 refinement pass was fine-tuned on fresh v5 renders, and the output now rounds loud peaks above 0.9.
+
+The comparison with `5ec32b8` used the same profiles at 38% strength. UTMOS estimates naturalness automatically. Word error rates count transcription errors across all words in each set.
+
+| Speech sample | UTMOS before | UTMOS after | Word error before | Word error after |
+| --- | ---: | ---: | ---: | ---: |
+| 706 validation clips, eight voices | 3.987 | 4.002 | 2.86% | 2.75% |
+| 200 longer CMU Arctic readings, Ryan and Serena | 3.996 | 4.010 | 6.22% | 6.61% |
+
+The 706 clips include 120 used to compare candidates. All 706 retained their exact sample counts and word and phone timings. The longer set used 100 different sentences, each spoken twice. Its SQUIM estimate rose from 4.476 to 4.486, while transcription errors rose from 146 to 155 in 2,346 words. The changes are small and listener preference remains untested.
+
+To repeat the fit, use the preceding engine and overlay (commit `5ec32b8`) under `previous/`, its floating-point `cycles-v6.pt` checkpoint from [the preceding training round](#pulse-variation-in-the-eight-voices), and the six local recording sets. The commands below produce candidate weights under `target/`. The recording sets and training checkpoints are separate from the player.
+
+```sh
+python tools/pack_tract.py previous/tract.ttso target/tract-v5.ttso --v5
+set --
+for n in 53 54 55 56 57 58; do
+  python tools/prepare_characters.py recordings/cast$n target/full$n previous/tract.ttso --wasm previous/tts.wasm
+  set -- "$@" --pair target/full$n recordings/cast$n
+done
+python tools/fit_texture.py target/texture.bin --cycles --epochs 28 "$@"
+set --
+for n in 53 54 55 56 57 58; do
+  python tools/prepare_characters.py recordings/cast$n target/data$n target/tract-v5.ttso --wasm previous/tts.wasm
+  set -- "$@" --pair target/data$n recordings/cast$n
+done
+python tools/fit_refiner.py target/tract-v5.ttso target/voice.ttso --rendered target "$@" \
+  --resume previous/cycles-v6.pt --packed --holds --detail --steps 1350 --batch 14 --seed 6201 \
+  --lr .000076 --perceptual .92 --preserve 1.25 --style 6.8 --penalty .095 --texture .016 \
+  --motion .48 --match-extent --contrast .64 --joins .14 --harmonics .93 --critic 1.3 \
+  --mix .53 --calibrate .34 .83 .84 .51 .07
+python tools/fit_refiner.py target/tract-v5.ttso target/tract.ttso --steps 0 --resume target/voice.pt \
+  --mix .51 --calibrate .18 .81 .72 .39 .05
+```
+
+Install `target/texture.bin` in `src/render/` and `target/tract.ttso` in `overlays/`, then rebuild with `npm run build:tract`.
 
 #### Pulse variation in the eight voices
 
@@ -1101,9 +1403,9 @@ Pass the bytes from [the neural model](overlays/neural.ttsn) (`4.74 MiB` / `4.97
 |---|---|---:|---:|---|
 | **Vocal tract (DSP)** *(no overlay)* | None | **0 B** | **~400–500× RT** | Instant load, tiny footprint, singing, custom random vocal tracts, whispers |
 | **Bark polish (`.ttso`)** | `male.ttso` / `female.ttso` | **185 KB** each | **~300× RT** | DSP speed & full voice controls with warmer studio spectral balance |
-| **Qwen-trained vocal tract** | `qwen_male.json` / `qwen_female.json` | **980 / 893 bytes** | ~443× RT in a local test | Editable physical voices with the vowel controller and filter built into WASM |
+| **Qwen-trained vocal tract** | `qwen_male.json` / `qwen_female.json` | **996 / 895 bytes** | ~443× RT in a local test | Editable physical voices with the vowel controller and filter built into WASM |
 | **Tract + trained model** | `tract.ttso` | **3,570,832 bytes** | ~20× RT in a local Chromium test | Eight physical character presets with shared pulse, source control and spectral filtering |
-| **Neural (default web studio)** | **`neural.ttsn`** | **4.74 MiB** (`4.97 MB`) | **21.5× RT** (`33 ms` load, `16.4 MiB` WASM RAM) | Realistic male & female voices with adjustable resonances, 141 neural vocal SFX and lip-sync |
+| **Neural (optional)** | **`neural.ttsn`** | **4.74 MiB** (`4.97 MB`) | **21.5× RT** (`33 ms` load, `16.4 MiB` WASM RAM) | Realistic male & female voices with adjustable resonances, 141 neural vocal SFX and lip-sync |
 | **Neural speech only** | `neural-speech.ttsn` | **4.30 MiB** (`4.51 MB`) | **21.5× RT** | Identical speech weights; explicit sound cues use the physical synthesizer |
 
 > **Notes on behavior when `neural.ttsn` is loaded:**
@@ -1112,9 +1414,57 @@ Pass the bytes from [the neural model](overlays/neural.ttsn) (`4.74 MiB` / `4.97
 > - Whispers (`[whisper]`), singing (`sing` / `singChorus`), and mechanical mouth sounds (`whistle`, `fweet`, `tsk`, `brr`, `raspberry`, `snore`) automatically fall back to the physical vocal-tract synthesizer — so full mixed dialogue scripts work seamlessly.
 > - Call `voice.clearOverlay()` at any time to remove external overlays without reloading WASM. Set `tractDetail` to zero to bypass the built-in filter too.
 
+### Design a neural character
+
+Run `npm run build`, then open **`pkg/neural.html`** directly from disk. The standalone page includes the player, engine, voice presets, and the neural model, so the full page is about 8.03 MB. It works offline. The [hosted Studio](https://tts.computer/) also starts in neural mode. The offline site bundle includes both models so you can switch without a network connection.
+
+1. Choose Rowan, Theo, June or Nell under **Neural characters**, or start with any of the eight voices.
+2. Choose a **Timbre**, then adjust its strength, speaker blend, brightness and vocal weight. Use **Hear each change** to compare the same sentence as you edit. Pitch, speed, expression and tract length also work in neural speech.
+3. Enter a name and select **Pin voice**. In **Dialogue**, click the name to insert its tag, such as `[voice_1]`. A pin lasts for this session. Use **Save setup** to keep the selected character and model choice. **Load JSON** restores it. A setup stores settings only.
+
+Try [The Last Train](demo/audio/The-Last-Train-Neural.mp3) in Dialogue.
+
+```text
+[rowan] We missed the last train.
+[theo] Then why can I hear one coming?
+[june] That old track has been closed for years.
+[nell] Look at the window. Somebody is waving at us.
+```
+
+The Studio registers the four tags above. In the JavaScript API, register your own names on the same instance. One model handles the entire script.
+
+```js
+import init, { TTS } from "./tts.js";
+await init();
+const voice = new TTS("female");
+voice.loadOverlay(await (await fetch("./overlays/neural.ttsn")).arrayBuffer());
+voice.configure({
+  neuralCharacter: 6, neuralAmount: 0.9, neuralBlend: 0.5,
+  neuralWeight: 0.42, neuralBrightness: -0.29, pitchHz: 168,
+  speed: 0.87, expressiveness: 1.28, tractLengthCm: 15.5, pauses: 1.05, room: 0.32
+});
+voice.registerVoice("june", voice.settings);
+voice.registerVoice("nell", {
+  preset: "female", neuralCharacter: 4, neuralAmount: 1, neuralBlend: 0.08,
+  neuralBrightness: 0.32, neuralWeight: -0.34, pitchHz: 214,
+  speed: 0.94, expressiveness: 1.19, tractLengthCm: 13.7, pauses: 1.05, room: 0.3
+});
+await voice.playScript("[june] Did you hear that? [nell] I thought it was you.");
+```
+
+| Setting | Range | Effect |
+|---|---|---|
+| `neuralCharacter` | 0–6 | 0 Original, 1 Cedar, 2 Ivy, 3 Kit, 4 Pippa, 5 Basil, 6 Mara |
+| `neuralAmount` | 0–1 | Strength of the selected timbre. At zero the original spectrum is restored. |
+| `neuralBlend` | 0–1 | Mixes up to 32% of the other speaker's learned embedding before the encoder. May change timing. |
+| `neuralBrightness` | −1 to 1 | Darker or brighter upper harmonics in voiced sounds |
+| `neuralWeight` | −1 to 1 | Lighter or fuller lower harmonics in voiced sounds |
+
+The two trained speakers remain the anchors. The blend stops short of an even mix because the decoder could switch registers within a sentence. The six timbres use learned changes to vowel, nasal and approximant resonances. They can be combined with either speaker. The character filters leave phase, pitch controls, pronunciation and word timing intact. Vocal effects keep the selected base speaker. Singing and whisper still use the physical renderer.
+
 ### Pitch and vocal tract controls
 
-In the demo, **Neural (4.7 MiB)** loads by default over HTTP; try the same sentence with different settings and turn on **Hear each change** for automatic playback.
+In the hosted Studio, turn on **Hear each change** to compare pitch and tract settings on the same sentence.
 
 - Under **Essentials**, shorten the tract to raise the resonances or lengthen it to lower them. The presets start at 17.55 cm for the male voice and 14.2 cm for the female voice. Pitch has a separate slider.
 - Under **Tract**, move F1 for vowel openness, F2 for tongue frontness, or F3–F5 for the higher resonances. Start with changes of 5–10%. Larger changes can affect vowel identity.
@@ -1139,11 +1489,11 @@ Vocal fold simulation remains part of the physical renderer. Whispers, singing a
 
 ### Compression and training
 
-The demo downloads only the selected overlay (defaulting to `overlays/neural.ttsn` over HTTP). Each built model URL includes its own content hash for cache invalidation. The single shipped neural model (`4,969,816` bytes / `4.74 MiB` including all 141 vocal sound effects, or `4,505,069` bytes / `4.30 MiB` speech-only) replaces the earlier `9.51 MiB` and `6.88 MiB` files: it pairs a compact `dim=192`, `post_dim=128×4` QAT acoustic network (`1.62 MB`) with an 8-layer, `mlp=576` full-parameter STE `INT4_g32` QAT `Vocos-24kHz` vocoder (`2.89 MB`) co-adapted end-to-end on a 3,691-clip UTMOS-curated studio corpus (`mean training UTMOS 4.444`).
+The hosted demo starts with `overlays/neural.ttsn` and fetches `overlays/tract.ttso` when you select the trained vocal tract. The site build adds content hashes to asset URLs so browsers pick up updated voices and engine code together. The single shipped neural model (`4,971,230` bytes / `4.74 MiB` including all 141 vocal sound effects, or `4,506,483` bytes / `4.30 MiB` speech-only) replaces the earlier `9.51 MiB` and `6.88 MiB` files: it pairs a compact `dim=192`, `post_dim=128×4` QAT acoustic network (`1.62 MB`) with an 8-layer, `mlp=576` full-parameter STE `INT4_g32` QAT `Vocos-24kHz` vocoder (`2.89 MB`) co-adapted end-to-end on a 3,691-clip UTMOS-curated studio corpus (`mean training UTMOS 4.444`).
 
 | Model | Model bytes (incl. 141 SFX) | Unseen BLIND UTMOS (male / female) | Speech speed (`bench_neural.mjs`) |
 |---|---:|---:|---:|
-| **Current `overlays/neural.ttsn` (sole default)** | **4,969,816** (`4.74 MiB`) | **4.30 / 4.38** (**4.34 avg**) | **21.49× RT** (`29.30×` laugh) |
+| **v1.6.0 `overlays/neural.ttsn` (before the prosody update)** | **4,969,816** (`4.74 MiB`) | **4.30 / 4.38** (**4.34 avg**) | **21.49× RT** (`29.30×` laugh) |
 | Previous full v1.5 (removed) | 9,975,524 (`9.51 MiB`) | 4.25 / 4.39 (4.32 avg) | 14.36× RT |
 | Previous compact v1.5 (removed) | 7,214,736 (`6.88 MiB`) | 4.15 / 4.27 (4.21 avg) | 19.31× RT |
 
@@ -1165,6 +1515,56 @@ python tools/pack_neural.py --speech-only overlays/neural.ttsn pkg/neural-speech
 ```
 
 Load the resulting file with the same API. Explicit sound cues such as `[laugh]` use the physical renderer. The automatic neural chuckle at the end of `[laughing]` speech requires the full bank.
+
+### Neural detail and character training
+
+The neural model totals **4,992,206 bytes**. The overlay contains 4,971,230 bytes including all 141 effects. The engine embeds 17,112 bytes of character filters and 3,864 bytes for long-form speech. The Studio build verifies the compiled tables against their source files and checks the combined size. Use the rebuilt engine with the overlay to get the updated voices.
+
+The [long-form trainer](tools/fit_neural_flow.py) learns small adjustments to phone duration and both ends of the pitch and energy curves. These use the existing network's hidden features. Adjustments start at eight words per window and reach full strength at twelve. Short replies, silence and the voicing prediction are left alone. The renderer keeps up to 32 words together and prefers written punctuation when a longer sentence needs another window.
+
+[Listen for “walked back again without even thinking”](demo/audio/Neural-Phrase-Join.mp3). Serena reads first, followed by Ryan. The gap before “without” fell from 240 to 45 ms for Serena and from 305 to 30 ms for Ryan. The updated readings start at 0:09.5 and 0:29.
+
+The fit used 205 paired readings from Qwen and reserved 50 for validation. With the learned adjustments at full strength, held-out prediction error fell from 0.208 to 0.204 for log duration, 0.843 to 0.833 for normalized pitch and 0.250 to 0.247 for normalized energy. On [60 other passages](tests/serena_paragraphs.json) read by both Studio voices, Whisper small made six word errors in 4,578 words with each build. Wav2Vec2 went from 76 to 74. Mean UTMOS rose from 4.131 to 4.150 and SQUIM fell from 4.526 to 4.516. These are automated checks. Listen to the [comparison](demo/audio/Neural-Rhythm-comparison.mp3) to judge the phrasing.
+
+The six learned timbres share the acoustic model. A second training pass used 192 matching prompts across the six voices to separate their resonances while preserving speech recognition. The Studio presets also differ in pace, pitch, tract length and speaker blend. Across the same 24 passages, the average WavLM cosine similarity between different starter characters fell from 0.750 to 0.702. For the same character across passages it rose from 0.978 to 0.980. WavLM also guided training, and some evaluation lines helped tune the presets. Whisper small counted 11 then 8 errors in 2,764 words. Wav2Vec2 counted 62 then 68.
+
+To repeat the long-form fit, build the native exporter with `cargo build --release --features dev-hooks --example say`. Use the paired WAV layout described in [fit_prosody.py](tools/fit_prosody.py). The training prompts concatenate [sentences](tests/serena_sentences.json) and [joins](tests/serena_joins.json), then sort by word count, keeping the input order for ties. The original run excluded one unusually slow take with `--exclude male_000`. Use that option only for rejected recordings in your own data.
+
+```sh
+python tools/fit_neural_flow.py overlays/neural.ttsn references flow.bin
+```
+
+After validation, copy the result to `src/neural/flow.bin` and run `npm run build`. The engine checks that the encoder and predictors match the training base. Refit if you change those weights.
+
+#### Earlier decoder and character fits
+
+The [decoder fit](tools/fit_neural_detail.py) updated the shared quantized Mel output using 1,392 paired readings, leaving the low harmonics below 900 Hz intact. On 348 reserved readings the mean spectral error across 20 bands fell from 4.87 to 4.79 dB for the lower voice and from 5.30 to 5.17 dB for the higher voice. The engine also gives adjacent repetitions a small pitch contrast when variation is enabled.
+
+Across 930 additional readings the automated scores were mixed. UTMOS went from 4.264 to 4.273 and SQUIM from 4.322 to 4.319. Whisper small counted 49 then 50 errors in 10,168 words. Wav2Vec2 counted 219 then 224. On the final 550 readings alone Whisper counted 18 errors each time. The acoustic comparisons measure similarity to the references. Listener preference remains open.
+
+The [character trainer](tools/fit_neural_characters.py) used 1,737 checked pairs from character sets 53–57. Each timbre has two 62-band responses per voiced sound, interpolated over its duration. On 229 separate readings from set 58, switching the filters on reduced mean absolute spectral error from 6.95 to 6.17 dB across those sounds. All six voices improved on that measure and retained the same phone timings.
+
+To refit, use the neural prosody export setup below and a separate target directory. The first command uses the earlier neural model and paired references with the same layout as the prosody trainer. The second takes character reference directories containing `manifest.json`, `lines.json` and the matching 24 kHz recordings.
+
+```sh
+python tools/fit_neural_detail.py before.ttsn references updated.ttsn
+python tools/fit_neural_characters.py target/characters set53/refs set54/refs set55/refs set56/refs set57/refs --model updated.ttsn --separate
+```
+
+The optional `--separate` pass uses PyTorch, Transformers, WavLM and Wav2Vec2 during training. After validation, copy `updated.ttsn` to `overlays/neural.ttsn` and `target/characters/characters.bin` to `src/neural/characters.bin`, then run `npm run build`.
+
+### Neural prosody update
+
+The previous prosody update refitted timing, pitch and energy on 2,402 paired readings from Ryan and Serena, with 600 readings reserved. The voicing output, spectral decoder, vocoder and all 141 effects stayed fixed. The full file was 4,969,816 bytes. The speech-only export was 4,505,069 bytes. Both are separate from the physical player.
+
+On 283 additional sentences rendered in both voices, UTMOS moved from 4.266 to 4.285 and SQUIM from 4.285 to 4.292. Automatic transcription errors fell from 121 to 112 in 4,354 words. Mean phoneme error rose slightly from 5.55% to 5.59%. The updated clips average 50 ms longer. These small differences are estimates. [Hear the two versions side by side](demo/audio/Neural-Prosody-comparison.mp3).
+
+To start from v1.6.0 with the paired 24 kHz reference layout below, use a fresh output path and run
+
+```sh
+cargo build --release --features dev-hooks --example say
+python tools/fit_prosody.py original/neural.ttsn references tuned.ttsn --prosody-only --workers 6
+```
 
 ### Preparing and fine-tuning the full model
 
@@ -1848,7 +2248,7 @@ The step from v1.2 to v1.3 separates the voiced tract path from lip/tooth turbul
 
 The step from v1.3 to v1.4 keeps `tts.wasm` 100% pure vocal-tract synthesis by default (with faster blocked velvet-noise room rendering, branch-free mirrored 2-mass vocal-fold FIR, and long-clause syntactic phrasing splits) while adding an optional pure-Rust client-CPU neural voice + vocal SFX runtime (`overlays/neural.ttsn`, 13.07 MB raw / 11.56 MB gzipped, plus 185 KB `.ttso` Bark polish overlays). Trained on 2,448 clean studio utterances aligned to exact Rust `Plan` tokens with Speech+SFX teacher-distilled `INT4_g32` QAT `Vocos-24kHz`, `neural.ttsn` delivers **4.29 / 4.35** unseen DEV and **4.28 / 4.32** blind UTMOS, **4.53 / 4.21** blind SQUIM, **3.5% / 3.4%** blind PER, 141 ASR-gated voice-matched SFX blueprints, and ~18 ms word-locked lip-sync at **~12.8× real time** on client CPU in WASM SIMD128.
 
-The step to v1.6 shrinks the neural overlay by **62%** vs v1.4 (and **50%** vs the removed v1.5 full file) down to a single default **`4.74 MiB`** (`4,969,816` bytes, incl. all 141 vocal SFX; `4.30 MiB` speech-only) while raising blind naturalness to **4.30 / 4.38 UTMOS** (**4.34 avg**, `4.2% / 4.2%` blind WER) and boosting client-CPU WASM SIMD128 speed to **21.49× real time** (`33.4 ms` load, `16.38 MiB` WASM RAM). It combines an expanded 3,691-clip UTMOS-curated studio corpus (`mean UTMOS 4.444`), end-to-end co-adapted `dim=192 / post=128×4` acoustic + `L=8 / mlp=576` STE `INT4_g32` QAT `Vocos-24kHz` weights, symmetric male upper-pitch soft-knee limiting, and Qwen-trained physical vocal-tract profiles (`overlays/tract.ttso`).
+The step to v1.6 shrinks the neural overlay by **62%** vs v1.4 (and **50%** vs the removed v1.5 full file) down to a single **`4.74 MiB`** (`4,969,816` bytes, incl. all 141 vocal SFX; `4.30 MiB` speech-only) while raising blind naturalness to **4.30 / 4.38 UTMOS** (**4.34 avg**, `4.2% / 4.2%` blind WER) and boosting client-CPU WASM SIMD128 speed to **21.49× real time** (`33.4 ms` load, `16.38 MiB` WASM RAM). It combines an expanded 3,691-clip UTMOS-curated studio corpus (`mean UTMOS 4.444`), end-to-end co-adapted `dim=192 / post=128×4` acoustic + `L=8 / mlp=576` STE `INT4_g32` QAT `Vocos-24kHz` weights, symmetric male upper-pitch soft-knee limiting, and Qwen-trained physical vocal-tract profiles (`overlays/tract.ttso`).
 
 ---
 

@@ -82,6 +82,8 @@ hmmm HH AH1 M
 mm AH1 M
 mmm AH1 M
 mhm AX M HH AH1 M
+mmhm AX M HH AH1 M
+mmhmm AX M HH AH1 M
 sh SH
 shh SH
 shhh SH
@@ -122,6 +124,17 @@ username Y UW1 Z ER N EY2 M
 website W EH1 B S AY2 T
 online AA1 N L AY2 N
 email IY1 M EY2 L
+
+amateurish AE1 M AX T ER2 IH SH
+sinew S IH1 N Y UW
+sinewy S IH1 N Y UW IY
+sinuous S IH1 N Y UW AX S
+clingy K L IH1 NG IY
+springy S P R IH1 NG IY
+stringy S T R IH1 NG IY
+swingy S W IH1 NG IY
+tangy T AE1 NG IY
+zingy Z IH1 NG IY
 
 # --- conversation, slang and newer words the dictionary lacks or reads wrongly ---
 # (checked by ear for an English speaker; the letter rules turn most of these into
@@ -176,6 +189,8 @@ y'know Y AX N OW1
 c'mon K AX M AA1 N
 d'you D Y AX
 tryna T R AY1 N AX
+kinda K AY1 N D AX
+lemme L EH1 M IY
 outta AW1 T AX
 shoulda SH UH1 D AX
 coulda K UH1 D AX

@@ -83,7 +83,12 @@ impl Cycle {
         // Start and finish at zero at the phase wrap, a little after
         // closure (phase .78). Remove the tapered mean before integrating
         // so neither pressure nor air flow accumulates across cycles.
-        let taper = |i: usize| (i.min(N - i) as f32 * 0.125).min(1.);
+        // Make the slope zero at both ends of each shoulder. Mirrored
+        // samples still sum to one, so the window area stays at 56.
+        let taper = |i: usize| {
+            let t = (i.min(N - i) as f32 * 0.125).min(1.);
+            t * t * (3. - 2. * t)
+        };
         let mut sum = 0.;
         for i in 0..N {
             self.rate[i] = wave[(i + 14) % N] * taper(i);

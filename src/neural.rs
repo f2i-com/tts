@@ -19,6 +19,7 @@ use crate::{word_timings, Speech};
 use std::f32::consts::PI;
 
 pub(crate) mod delivery;
+mod flow;
 mod packed;
 mod prosody;
 mod tract;
@@ -725,7 +726,8 @@ impl VarPredictor {
         })
     }
 
-    fn forward(&self, x: &[f32], n_len: usize, row_buf: &mut Vec<f32>) -> Vec<f32> {
+    fn forward(&self, x: &[f32], tokens: &[TokMeta], row_buf: &mut Vec<f32>, head: flow::Head, strength: f32) -> Vec<f32> {
+        let n_len = tokens.len();
         let dim = self.c1.out_ch;
         let out_ch = self.out.w.rows();
         let mut h1 = vec![0.0f32; n_len * dim];
@@ -742,6 +744,7 @@ impl VarPredictor {
         }
         let mut y = vec![0.0f32; n_len * out_ch];
         self.out.forward(&h2, n_len, &mut y, row_buf);
+        head.adapt(strength, tokens, &h2, &mut y);
         #[cfg(feature = "dev-hooks")]
         training::hidden(self.head_offset, &h2);
         y
@@ -1030,6 +1033,7 @@ fn resample_sound_mel(chosen: &NeuralSound, n_mels: usize, t_out: usize, bin_shi
 
 pub struct NeuralVoice {
     version: u32,
+    long_form: bool,
     dim: usize,
     n_mels: usize,
     voc_dim: usize,
@@ -1120,6 +1124,7 @@ impl NeuralVoice {
         let _e_std = r.f32()?;
         let bank_offset = if ver >= 3 { r.u32()? as usize } else { 0 };
 
+        let encoder_start = r.pos;
         let tok_emb = r.read_mat(vocab, dim)?.unpack_all();
         let stress_emb = r.read_mat(3, dim)?.unpack_all();
         let weight_emb = r.read_mat(3, dim)?.unpack_all();
@@ -1141,6 +1146,7 @@ impl NeuralVoice {
         let dur_pred = VarPredictor::read(&mut r, dim, 1)?;
         let pitch_pred = VarPredictor::read(&mut r, dim, p_ch)?;
         let energy_pred = VarPredictor::read(&mut r, dim, e_ch)?;
+        let long_form = flow::matches(ver, dim, &bytes[encoder_start..r.pos]);
         let pitch_emb = LinearLayer::read(&mut r, dim, p_ch)?;
         let energy_emb = LinearLayer::read(&mut r, dim, e_ch)?;
         let frame_emb = LinearLayer::read(&mut r, dim, f_ch)?;
@@ -1217,6 +1223,7 @@ impl NeuralVoice {
 
         Ok(Self {
             version: ver,
+            long_form,
             dim,
             n_mels,
             voc_dim,
@@ -1562,7 +1569,19 @@ impl NeuralVoice {
 
         // 1. Token + prosody + speaker + sinusoidal positional embedding
         let mut h = vec![0.0f32; n_len * dim];
-        let spk_row = &self.spk_emb[spk * dim..(spk + 1) * dim];
+        // Mix the two trained embeddings before the encoder and duration
+        // predictor. Every character shares one decoder and one vocoder.
+        // Near the midpoint the decoder can switch registers within a
+        // word. Stay on the selected speaker's side and use that speaker's
+        // original F0 normalization throughout, independent of the mix.
+        let blend = cfg.neural_blend.clamp(0.0, 1.0) as f32 * 0.32;
+        let mut spk_row = &self.spk_emb[spk * dim..(spk + 1) * dim];
+        let blended: Vec<f32>;
+        if blend != 0.0 {
+            let other = &self.spk_emb[(1 - spk) * dim..(2 - spk) * dim];
+            blended = spk_row.iter().zip(other).map(|(&a, &b)| a + blend * (b - a)).collect();
+            spk_row = &blended;
+        }
         let mut inv_freq = vec![0.0f32; dim / 2];
         for i in 0..dim / 2 {
             inv_freq[i] = (-((2 * i) as f32) * (10000.0f32.ln() / dim as f32)).exp();
@@ -1594,9 +1613,10 @@ impl NeuralVoice {
         self.enc_norm.forward_inplace(&mut h, n_len);
 
         // 3. Variance Adaptors (Duration, Pitch, Energy)
-        let log_dur = self.dur_pred.forward(&h, n_len, &mut row_buf);
-        let mut p_hat = self.pitch_pred.forward(&h, n_len, &mut row_buf);
-        let mut e_hat = self.energy_pred.forward(&h, n_len, &mut row_buf);
+        let strength = flow::strength(self.long_form, toks);
+        let log_dur = self.dur_pred.forward(&h, toks, &mut row_buf, flow::Head::Duration, strength);
+        let mut p_hat = self.pitch_pred.forward(&h, toks, &mut row_buf, flow::Head::Pitch, strength);
+        let mut e_hat = self.energy_pred.forward(&h, toks, &mut row_buf, flow::Head::Energy, strength);
 
         let laugh = (cfg.laughter as f32).clamp(0.0, 1.0);
         let default_pitch = if spk == 1 { 190.5f64 } else { 98.0f64 };
@@ -1975,7 +1995,7 @@ impl NeuralVoice {
 
             spoken_seconds += chunk.len() as f64 * cfg.speed / crate::SAMPLE_RATE as f64;
             if index + 1 < groups.len() {
-                delivery.advance(&mut phrase_rng, cfg);
+                delivery.advance(&mut phrase_rng, cfg, toks, &groups[index + 1]);
                 let punc = toks.last().unwrap().punc;
                 delivery::append_gap(&mut samples, &mut synced_frames, cfg, punc, spoken_seconds, delivery.pause);
                 if !crate::plan::is_continuation_mark(punc) {

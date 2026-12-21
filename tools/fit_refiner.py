@@ -229,19 +229,31 @@ def encoder(device):
 class SpeechCritic:
     """Training-only classifier for local texture in the frozen speech features."""
 
-    def __init__(self, device, width=4 * 768):
+    def __init__(self, device, width=4 * 768, transitions=False):
+        self.transitions = transitions
         self.net = nn.Sequential(
-            nn.Linear(width, 128), nn.LeakyReLU(0.2), nn.Linear(128, 1)
+            nn.Linear(width * (3 if transitions else 1), 128),
+            nn.LeakyReLU(0.2),
+            nn.Linear(128, 1),
         ).to(device)
         self.optimizer = torch.optim.AdamW(
             self.net.parameters(), lr=0.0002, betas=(0.5, 0.99)
         )
 
+    def context(self, features):
+        # Keep windows within one take. Incoming and outgoing changes
+        # expose both gradual movements and abrupt changes of direction.
+        x = torch.cat(features, -1)
+        if not self.transitions:
+            return x
+        delta = x.diff(dim=1)
+        return torch.cat((x[:, 1:-1], delta[:, :-1], delta[:, 1:]), -1)
+
     def __call__(self, generated, reference):
-        # The two readings have different timing. Classify each frame
-        # independently so the critic cannot learn alignment errors.
-        x = torch.cat(generated, -1)
-        y = torch.cat(reference, -1)
+        # Classify local events independently in each reading so the
+        # critic cannot learn alignment errors between the two takes.
+        x = self.context(generated)
+        y = self.context(reference)
         self.optimizer.zero_grad(set_to_none=True)
         loss = (
             self.net(x.detach()).square().mean()
@@ -258,6 +270,39 @@ class SpeechCritic:
         return (prediction - 1).square().mean()
 
 
+def phone_contrast(student, teacher, mapping, speed, phones):
+    """Distinguish aligned phones from other sounds in the same utterance.
+
+    Keeping the negatives in the same utterance prevents the network from
+    solving the task by recognizing the speaker. A repeated phone is never
+    a negative. WavLM centres are 12.5 ms into each 20 ms step.
+    """
+    mid = torch.arange(student.shape[1], device=student.device) * 4 + 2
+    pos = (0.5 * (mapping[:, mid] + mapping[:, mid + 1]) - 0.0125) / 0.02
+    ids = phones[:, mid].argmax(-1)
+    valid = (
+        (ids != 0)
+        & (pos >= 1)
+        & (pos <= teacher.shape[1] - 2)
+        & (speed[:, mid] > 0.4)
+        & (speed[:, mid] < 2.4)
+        & (phones[:, mid + 1].argmax(-1) == ids)
+    )
+    j = pos.long().clamp(0, teacher.shape[1] - 2)
+    k = torch.arange(len(student), device=student.device)[:, None]
+    target = torch.lerp(
+        teacher[k, j], teacher[k, j + 1], (pos - j).clamp(0, 1).unsqueeze(-1)
+    )
+    scores = student @ F.normalize(target, dim=-1).transpose(1, 2) / 0.07
+    correct = scores.diagonal(dim1=1, dim2=2)
+    negative = (ids[:, :, None] != ids[:, None, :]) & valid[:, None, :]
+    # Include the positive explicitly, even for a crop of one sustained vowel.
+    margin = (scores - correct.unsqueeze(-1)).masked_fill(~negative, -torch.inf)
+    cost = F.pad(margin, (0, 1)).logsumexp(-1)
+    weights = valid * (1.0 + (ids > 16).float())
+    return (weights * cost).sum() / weights.sum().clamp_min(1)
+
+
 def perceptual(
     features,
     a,
@@ -269,6 +314,8 @@ def perceptual(
     style=0.0,
     critic=None,
     weight=0.0,
+    phones=None,
+    clarity=0.0,
 ):
     def stats(z):
         return torch.cat((z.mean(1), z.std(1), z.diff(dim=1).std(1)), 1)
@@ -277,6 +324,8 @@ def perceptual(
         y = features(b)
     x = features(a)
     local = sum(connected.local_distance(u, v, mapping, speed) for u, v in zip(x, y))
+    if clarity:
+        local = local + clarity * phone_contrast(x[-1], y[-1], mapping, speed, phones)
     global_fit = sum((stats(u) - stats(v)).square().sum(1).mean() for u, v in zip(x, y))
     if style:
         # Match systematic differences across recordings. Pairwise frame
@@ -640,7 +689,20 @@ def harmonic_features(wave, detail=False):
     return torch.cat(features, -1), voiced
 
 
-def harmonic_loss(audio, ref, mapping, speed, rows, detail=False):
+def harmonic_motion(predicted, target, mask):
+    """Match the extent of harmonic changes over 40 ms of continuous voicing."""
+    # Windows must stay inside one clip. Compare the average amount of
+    # change, since the two speakers need not swell on the very same cycle.
+    valid = mask.unfold(1, 5, 1).all(-1)
+
+    def movement(features):
+        delta = (features[:, 4:, :3] - features[:, :-4, :3]).abs().clamp_max(2.)
+        return (delta * valid).sum((0, 1)) / valid.sum().clamp_min(1)
+
+    return F.smooth_l1_loss(movement(predicted), movement(target), beta=0.15)
+
+
+def harmonic_loss(audio, ref, mapping, speed, rows, detail=False, motion=0.0):
     """Compare reliable mapped vowels without matching absolute pitch or gain."""
     predicted, voiced = harmonic_features(audio, detail)
     target, periodic = harmonic_features(ref, detail)
@@ -666,7 +728,12 @@ def harmonic_loss(audio, ref, mapping, speed, rows, detail=False):
         * mask
     ).sum() / (count * delta.size(-1))
     bias = (delta * mask).sum((0, 1)) / count
-    return absolute + 0.5 * bias.square().mean()
+    loss = absolute + 0.5 * bias.square().mean()
+    if motion:
+        loss = loss + motion * harmonic_motion(
+            predicted[:, : pos.size(1)], target[k, ids], mask
+        )
+    return loss
 
 
 def train(args):
@@ -727,7 +794,7 @@ def train(args):
     if args.texture:
         disc = Texture().to(device)
         dopt = torch.optim.AdamW(disc.parameters(), lr=0.00018, betas=(0.5, 0.99))
-    critic = SpeechCritic(device) if args.critic else None
+    critic = SpeechCritic(device, transitions=args.transitions) if args.critic else None
     for step in range(1, args.steps + 1):
         rows, wave, ref, mapping, speed = sample()
         optim.zero_grad(set_to_none=True)
@@ -756,7 +823,7 @@ def train(args):
         loss = fit + args.penalty * penalty + 0.14 * smooth
         if args.harmonics:
             loss = loss + args.harmonics * harmonic_loss(
-                audio, ref, mapping, speed, rows, args.detail
+                audio, ref, mapping, speed, rows, args.detail, args.harmonic_motion
             )
         if args.joins:
             loss = loss + args.joins * connected_colour(
@@ -779,6 +846,8 @@ def train(args):
                 args.style,
                 critic,
                 args.critic * min(1.0, step / 120),
+                rows[:, :, 55:96],
+                args.clarity,
             )
             loss = loss + args.perceptual * speech
         loss.backward()
@@ -834,6 +903,11 @@ def main():
         default=0.0,
         help="Train a frame discriminator on the perceptual encoder features",
     )
+    parser.add_argument(
+        "--transitions",
+        action="store_true",
+        help="Give the speech critic changes into and out of each frame",
+    )
     parser.add_argument("--texture", type=float, default=0.0)
     parser.add_argument(
         "--harmonics",
@@ -841,7 +915,17 @@ def main():
         default=0.0,
         help="Match pitch-relative harmonic levels and contrast inside vowels",
     )
+    parser.add_argument(
+        "--harmonic-motion",
+        type=float,
+        default=0.0,
+        help="Match changes in the first four harmonics inside voiced vowels",
+    )
     parser.add_argument("--contrast", type=float, default=0.0)
+    parser.add_argument(
+        "--clarity", type=float, default=0.0,
+        help="Match individual phones against other sounds in the same WavLM crop",
+    )
     parser.add_argument(
         "--motion",
         type=float,
@@ -903,6 +987,16 @@ def main():
         parser.error("--playback must be in (0, 1]")
     if not np.isfinite(args.harmonics) or args.harmonics < 0:
         parser.error("--harmonics must be finite and nonnegative")
+    if (
+        not np.isfinite(args.harmonic_motion)
+        or args.harmonic_motion < 0
+        or (args.harmonic_motion and not args.harmonics)
+    ):
+        parser.error("--harmonic-motion requires nonnegative weight and --harmonics")
+    if args.transitions and not args.critic:
+        parser.error("--transitions requires --critic")
+    if not np.isfinite(args.clarity) or args.clarity < 0 or (args.clarity and not args.perceptual):
+        parser.error("--clarity requires nonnegative weight and --perceptual")
     if (
         not np.isfinite(args.critic)
         or args.critic < 0

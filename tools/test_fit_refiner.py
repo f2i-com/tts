@@ -18,6 +18,28 @@ class RefinerTests(unittest.TestCase):
         cls.r = fit_refiner
         cls.t = torch
 
+    def test_phone_contrast_matches_only_distinct_voiced_or_unvoiced_phones(self):
+        t, r = self.t, self.r
+        # A 5 ms timestamp grid maps the two 20 ms student steps to
+        # teacher steps 1 and 2, with a frame of context on each side.
+        x = t.eye(2).unsqueeze(0).requires_grad_()
+        teacher = t.cat((x.detach(), x.detach()), dim=1).roll(1, dims=1)
+        times = t.arange(8)[None, :] * 0.005 + 0.02
+        speed = t.ones_like(times)
+        ids = t.tensor([[1] * 4 + [18] * 4])
+        phones = t.nn.functional.one_hot(ids, 20).float()
+        correct = r.phone_contrast(x, teacher, times, speed, phones)
+        wrong = r.phone_contrast(x.flip(1), teacher, times, speed, phones)
+        self.assertLess(correct.item(), 0.001)
+        self.assertGreater(wrong.item(), 1)
+        for single in (phones[:, :1].expand_as(phones), t.zeros_like(phones)):
+            loss = r.phone_contrast(x, teacher, times, speed, single)
+            self.assertEqual(loss.item(), 0)
+            loss.backward()
+            self.assertTrue(t.isfinite(x.grad).all())
+        wrong.backward()
+        self.assertGreater(x.grad.abs().sum().item(), 0)
+
     def test_speech_critic_separates_the_two_gradient_steps(self):
         t, r = self.t, self.r
         critic = r.SpeechCritic("cpu", width=16)
@@ -35,6 +57,36 @@ class RefinerTests(unittest.TestCase):
             self.assertTrue(t.isfinite(x.grad).all())
             self.assertGreater(x.grad.abs().sum().item(), 0)
             x.grad = None
+
+    def test_critic_transitions_stay_inside_each_recording(self):
+        t, r = self.t, self.r
+        critic = r.SpeechCritic("cpu", width=1, transitions=True)
+        x = t.tensor([[[1.0], [4.0], [2.0]], [[9.0], [9.0], [9.0]]], requires_grad=True)
+        y = t.randn(2, 5, 1, requires_grad=True)
+        t.testing.assert_close(
+            critic.context([x]), t.tensor([[[4.0, 3.0, -2.0]], [[9.0, 0.0, 0.0]]])
+        )
+        critic([x], [y]).backward()
+        self.assertTrue(t.isfinite(x.grad).all())
+        self.assertGreater(x.grad.abs().sum().item(), 0)
+        self.assertIsNone(y.grad)
+
+    def test_harmonic_motion_requires_continuous_voicing(self):
+        t, r = self.t, self.r
+        target = t.ones(2, 5, 3)
+        target[1] *= 9
+        mask = t.ones(2, 5, 1, dtype=t.bool)
+        source = t.zeros_like(target)
+        # Different steady levels in consecutive clips are not a change.
+        self.assertEqual(r.harmonic_motion(source, target, mask).item(), 0)
+        source[:, -1] = 0.6
+        source.requires_grad_(True)
+        loss = r.harmonic_motion(source, target, mask)
+        self.assertGreater(loss.item(), 0)
+        loss.backward()
+        self.assertTrue(t.isfinite(source.grad).all())
+        mask[:, 2] = False
+        self.assertEqual(r.harmonic_motion(source, target, mask).item(), 0)
 
     def test_harmonic_loss_respects_pitch_and_voicing(self):
         t, r = self.t, self.r

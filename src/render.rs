@@ -13,6 +13,7 @@
 //!     lip radiation and a parallel F2/F3 presence tap, then a soft tissue roll-off.
 //!  5. Chest body resonator, voice bar, and frication / burst noise shaped at the lips.
 
+pub(crate) mod cadence;
 pub(crate) mod conversation;
 mod cycles;
 mod delivery;
@@ -23,6 +24,7 @@ mod source;
 mod sustain;
 mod tract_filter;
 mod vibration;
+mod vowel;
 
 use crate::config::{Gender, VoiceConfig, TONE_BANDS, TONE_BANDS_HZ};
 use crate::folds::{Drive, Folds, Larynx, Voicing};
@@ -2817,7 +2819,7 @@ impl Renderer {
 
             // Refine the tract output before room reflections, limiting and RMS measurement.
             if let Some(detail) = &mut self.detail {
-                detail.process(&self.frames, fi, &mut dry_buf);
+                detail.process(&self.frames, fi, drive.vowel, &mut dry_buf);
             }
             // Pass 3: Blocked room tail + DC blocker + soft limiter
             if room_on {

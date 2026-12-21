@@ -45,6 +45,7 @@
         <div id="scriptToolbar" class="director-bar" hidden>
           <span class="dir-label">Voice</span>
           <span id="characterTags"></span>
+          <span id="neuralTags" hidden></span>
           <button type="button" class="tag-pill" data-tag="[female] ">female</button>
           <button type="button" class="tag-pill" data-tag="[male] ">male</button>
           <button type="button" class="tag-pill" data-tag="[bright, cheerful] ">bright</button>
@@ -243,14 +244,14 @@
         <div class="voice-cards profiles-grid" id="tractCards" aria-label="Qwen3-TTS trained voices"></div>
         <div class="model-row">
           <label for="overlaySelect">Speech model</label>
-          <select id="overlaySelect" aria-label="Voice overlay mode">
-                <option value="none">No overlay</option>
-                <option value="tract" selected>Tract + trained overlay</option>
-                <option value="bark">Bark polish (185 KB)</option>
-                <option value="neural">Neural (4.7 MiB)</option>
-              </select>
+          <select id="overlaySelect" autocomplete="off">
+            <option value="neural" selected>Neural (up to 5 MB)</option>
+            <option value="tract">Trained vocal tract</option>
+            <option value="none">Vocal tract only</option>
+            <option value="bark">Bark polish (185 KB)</option>
+          </select>
         </div>
-        <div id="strengthWrap">
+        <div id="strengthWrap" hidden>
           <label class="slider">
             <span class="s-name">Model strength</span><output id="strengthValue" for="modelStrength">38%</output>
             <span class="s-track" style="--def: .38"><input class="rng" type="range" id="modelStrength" min="0" max="100" value="38" aria-label="Model strength" title="Double-click to return to 38%"></span>
@@ -258,16 +259,39 @@
           <button class="sm" id="bypassBtn" type="button" aria-pressed="false" title="Temporarily hear the same voice without the speech overlay">Bypass</button>
         </div>
         <p class="source-note" id="profileStatus" role="status">Loading trained voices…</p>
+        <p class="source-note" id="neuralHint" hidden>Choose Neural to blend speakers and create your own characters. The optional model includes vocal effects.</p>
+        <section id="neuralControls" aria-labelledby="designerTitle" hidden>
+          <div class="sub-head">
+            <h3 id="designerTitle">Neural characters</h3>
+            <button type="button" id="previewCharacter" class="sm" title="Preview this voice on the same short line without changing the composer"><span class="ico ico-play" aria-hidden="true"></span>Preview</button>
+          </div>
+          <div class="voice-cards" id="neuralCards" aria-label="Character starting points"></div>
+          <div id="neuralTimbre">
+            <div class="timbre-row">
+              <label for="neuralCharacter">Timbre</label>
+              <select id="neuralCharacter" aria-describedby="timbreHint" autocomplete="off"></select>
+            </div>
+            <div id="slidersTimbre"></div>
+            <p id="timbreHint" class="source-note">Shape the resonance of either speaker without changing pitch.</p>
+          </div>
+          <div class="slider-grid" id="slidersNeural"></div>
+          <p class="source-note" id="neuralWhisper" hidden>Whisper uses the vocal tract. <button class="sm" id="resumeNeural" type="button">Turn off whisper</button></p>
+          <form id="pinCharacter">
+            <input type="text" id="characterName" maxlength="32" aria-label="Character name" placeholder="Character name" autocomplete="off">
+            <button class="solid" type="submit">Pin voice</button>
+          </form>
+          <p class="source-note">Pin a copy for dialogue in this session. Save a setup below to keep it for later.</p>
+        </section>
+        <div id="pinnedVoicesWrap" hidden>
+          <div class="voice-group-label">Pinned <span class="field-note">Select a name under Dialogue to insert its tag.</span></div>
+          <div class="voice-cards" id="pinnedCards"></div>
+        </div>
         <details class="library">
           <summary>More voices &amp; presets</summary>
           <div class="seg seg-sm" role="group" aria-label="Base voice">
             <button type="button" id="male" aria-pressed="true">Male</button>
             <button type="button" id="female" aria-pressed="false">Female</button>
           </div>
-        <div id="pinnedVoicesWrap" hidden>
-          <div class="voice-group-label">Pinned <span class="field-note">use as <code>[voice_1]</code> in dialogue and chorus</span></div>
-          <div class="voice-cards" id="pinnedCards"></div>
-        </div>
 
         <div class="voice-group-label">Built in</div>
         <div class="voice-cards" id="builtinCards"></div>
@@ -283,7 +307,7 @@
         </details>
         <details class="library" id="voiceFiles">
           <summary>Save or load a voice</summary>
-          <p class="source-note">Save a setup to include the selected model, strength and bypass. Voice JSON saves the physical settings for use with the API.</p>
+          <p class="source-note">A setup saves this voice and model selection. Voice JSON saves just the settings for use with the API.</p>
           <div class="form-row">
             <button type="button" id="saveSetup" class="sm solid">Save setup</button>
             <button type="button" id="loadProfile" class="sm">Load JSON…</button>
@@ -299,7 +323,7 @@
           <h2>Controls</h2>
           <label class="check" title="Speak again shortly after any control changes"><input type="checkbox" id="autoSpeakCheck"><span>Hear each change</span></label>
         </div>
-        <p id="neuralControls" class="pane-note" hidden>Shape neural speech with tract length, F1–F5 under Tract, or the chart under Sounds. Pitch shifts relative to the preset. Fold settings apply to physical synthesis only.</p>
+        <p id="neuralControlHint" class="pane-note" hidden>Set pitch and pace here. Tract and Sounds shape vowel resonances. Physical voice controls return when you switch models.</p>
         <div class="tabs" role="tablist">
           <button type="button" class="tab-btn active" data-tab="tabEssentials" role="tab" aria-selected="true">Essentials</button>
           <button type="button" class="tab-btn" data-tab="tabPhysics" role="tab" title="Formants, vocal folds and airway">Tract</button>
@@ -331,7 +355,7 @@
           <div class="sub-head sub-head-gap"><h3>Formants</h3></div>
           <div class="slider-grid" id="slidersFormants"></div>
           <p class="hint-line">Each slider moves one resonance across all vowels. To move them together, change tract length under Essentials.</p>
-          <div class="sub-head sub-head-gap"><h3>Larynx and airway</h3></div>
+          <div class="sub-head sub-head-gap" id="larynxHeading"><h3>Larynx and airway</h3></div>
           <div class="slider-grid" id="slidersPhysics"></div>
         </div>
 
@@ -449,7 +473,7 @@
   if (location.protocol === "file:") {
     app.src = "../pkg/studio.js";
     app.onerror = () => document.getElementById("status").textContent =
-      "Run npm run build:tract in the project folder to create the offline studio.";
+      "Run npm run build in the project folder to create the offline studio.";
   } else {
     app.type = "module";
     app.src = "./app.js";

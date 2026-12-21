@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<meta charset="windows-1252">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Compact vocal tract &middot; tts.computer</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 "Segoe UI",system-ui,sans-serif;background:#e9efec;color:#12302b}
+main{width:min(650px,94%);margin:clamp(20px,7vh,75px) auto}
+header,footer,label,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header,footer{font-size:14px;color:#43615a;padding:0 4px}
+section{background:#fff;border:1px solid #c7d7d0;border-radius:20px;margin:15px auto;padding:clamp(14px,4vw,30px);box-shadow:0 10px 30px #173b2b09}
+h1{margin:0;font:normal clamp(28px,6vw,41px)/1.1 Georgia,serif;letter-spacing:-.04em}
+button,select{font:600 15px system-ui;padding:11px 15px;background:#f1f6f3;border:1px solid #ceddd6;color:inherit;border-radius:10px;cursor:pointer}
+select{min-width:110px}
+button:hover,select:hover{filter:brightness(.94)}
+button:disabled{opacity:.5}
+#play{background:#096957;color:white;border-color:#096957;min-width:106px}
+textarea{width:100%;resize:vertical;display:block;margin:20px 0 15px;padding:14px;border-radius:12px;border:1px solid #b8ccc4;font:21px/1.45 Georgia,serif;color:inherit}
+canvas{display:block;width:100%;height:75px;background:#133c37;border-radius:10px}
+audio{width:100%;height:40px;margin-top:12px}
+#controls{display:grid;grid-template-columns:1fr 1fr;gap:14px 28px;margin:22px 0}
+label{font-size:14px;font-weight:600}
+output{font:14px Consolas,monospace;color:#096957}
+input{accent-color:#096957;width:100%;margin:7px 0 0}
+a{color:#096957;font-weight:600;white-space:nowrap}
+:focus-visible{outline:3px solid #cb7338;outline-offset:3px}
+@media(max-width:490px){#controls{grid-template-columns:1fr;gap:9px}footer{flex-wrap:wrap}select{min-width:95px}}
+</style>
+<main>
+  <header><strong>tts.computer</strong><span>Offline &middot; 24 kHz</span></header>
+  <section>
+    <div class="row"><h1>Vocal tract</h1><select id="voice" aria-label="Voice" disabled></select></div>
+    <textarea id="text" rows="3" maxlength="2000" aria-label="Words to speak">By the time we reached the top of the hill, the mist had lifted and we could see all the way across the harbour.</textarea>
+    <canvas id="wave" width="1200" height="150" aria-label="Waveform"></canvas>
+    <audio controls id="audio" hidden></audio>
+    <div id="controls">
+      <div><label for="pitchHz">Pitch <output id="pitch"></output></label>
+        <input type="range" id="pitchHz" min="60" max="350" step=".5"></div>
+      <div><label for="speed">Speed <output id="rate"></output></label>
+        <input type="range" id="speed" min=".6" max="1.6" step=".005"></div>
+      <div><label for="tractLengthCm">Tract length <output id="length"></output></label>
+        <input type="range" id="tractLengthCm" min="12.2" max="21.5" step=".01"></div>
+      <div><label for="tractDetail">Tract detail <output id="detail"></output></label>
+        <input type="range" id="tractDetail" min="0" max="1" step=".01"></div>
+    </div>
+    <div class="row"><button id="play" disabled>Play</button><button id="reset" disabled>Reset voice</button></div>
+  </section>
+  <footer><span id="status" role="status">Loading voices&hellip;</span><a id="save" hidden>Save WAV</a></footer>
+</main>
+<script id="payload" type="application/octet-stream">{{data}}</script>
+<script>
+{{restore}}
+{{render}}
+const $ = id => document.getElementById(id);
+const inputs = [...document.querySelectorAll("#controls input")];
+let profiles, engine, url;
+function show() {
+  $("pitch").value = $("pitchHz").value + " Hz";
+  $("rate").value = $("speed").value + "x";
+  $("length").value = $("tractLengthCm").value + " cm";
+  $("detail").value = Math.round($("tractDetail").value * 100) + "%";
+}
+function reset() {
+  for (const input of inputs) input.value = profiles[$("voice").value][1][input.id];
+  show();
+  render(false);
+}
+function wave(samples) {
+  const pcm = new Int16Array(samples.length + 22);
+  const h = new DataView(pcm.buffer);
+  h.setUint32(0, 0x52494646);
+  h.setUint32(4, pcm.byteLength - 8, true);
+  h.setUint32(8, 0x57415645);
+  h.setUint32(12, 0x666d7420);
+  h.setUint32(16, 16, true);
+  h.setUint16(20, 1, true);
+  h.setUint16(22, 1, true);
+  h.setUint32(24, 24000, true);
+  h.setUint32(28, 48000, true);
+  h.setUint16(32, 2, true);
+  h.setUint16(34, 16, true);
+  h.setUint32(36, 0x64617461);
+  h.setUint32(40, samples.length * 2, true);
+  samples.forEach((x, i) => { pcm[i+22] = x * (x < 0 ? 32768 : 32767); });
+  return new Blob([pcm], {type:"audio/wav"});
+}
+function render(play) {
+  try {
+    const [name, preset] = profiles[$("voice").value], options = {...preset};
+    for (const input of inputs) options[input.id] = input.valueAsNumber;
+    const samples = renderCompact(engine, options, $("text").value.trim());
+    const ctx = $("wave").getContext("2d");
+    ctx.clearRect(0, 0, 1200, 150);
+    ctx.fillStyle = "#96e4c7";
+    for (let i=0; i<300; i++) {
+      let peak = 0;
+      for (let j=Math.floor(samples.length*i/300); j<samples.length*(i+1)/300; j++)
+        peak = Math.max(peak, Math.abs(samples[j]));
+      const h = Math.max(1, peak * 74);
+      ctx.fillRect(i*4, 75-h, 3, 2*h);
+    }
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(wave(samples));
+    $("audio").src = $("save").href = url;
+    $("save").download = name + ".wav";
+    $("audio").hidden = $("save").hidden = false;
+    $("status").textContent = name + " / Physical speech / " + (samples.length/24000).toFixed(2) + " s";
+    if (play) $("audio").play().catch(() => $("status").textContent = "Press play on the audio player.");
+  } catch (error) { $("status").textContent = error.message; }
+}
+async function init() {
+  const data = $("payload").textContent;
+  const alphabet = new TextDecoder("windows-1252").decode(Uint8Array.from({length:256}, (_, i) => i));
+  const codes = new Map(Array.from(alphabet, (char, i) => [char, i]));
+  const bytes = new Uint8Array(data.length);
+  let count = 0;
+  for (let i=0; i<data.length; i++) {
+    const b = codes.get(data[i]);
+    bytes[count++] = b === 255 ? codes.get(data[++i]) ^ 1 : b;
+  }
+  const stream = new Blob([bytes.subarray(0,count)]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const unpacked = new Uint8Array(await new Response(stream).arrayBuffer());
+  const end = unpacked.indexOf(10);
+  const meta = JSON.parse(new TextDecoder().decode(unpacked.subarray(0,end)));
+  const wasm = restore(unpacked.subarray(end+1), meta.tables);
+  engine = (await WebAssembly.instantiate(wasm)).instance.exports;
+  profiles = meta.profiles;
+  profiles.forEach(([name], i) => $("voice").append(new Option(name, i)));
+  $("play").disabled = $("voice").disabled = $("reset").disabled = false;
+  $("voice").onchange = $("reset").onclick = reset;
+  $("controls").oninput = show;
+  $("play").onclick = () => render(true);
+  reset();
+}
+init().catch(e => $("status").textContent = "Unable to load voices. " + e.message);
+</script>
+</html>

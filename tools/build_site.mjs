@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildStudio } from "./build_studio.mjs";
+import { buildStudio, readEngine } from "./build_studio.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkgDir = path.join(root, "pkg");
@@ -23,7 +23,9 @@ if (!fs.existsSync(path.join(pkgDir, "tts.wasm"))) {
   });
 }
 
-buildStudio();
+const engine = readEngine();
+buildStudio(engine);
+buildStudio(engine, { neural: true });
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(path.join(distDir, "profiles"), { recursive: true });
 fs.mkdirSync(path.join(distDir, "overlays"), { recursive: true });
@@ -47,30 +49,34 @@ if (fs.existsSync(overlaysDir)) {
   }
 }
 
-// 3. Copy demo HTML + CSS, and rewrite `../pkg/`, `../profiles/`, `../overlays/` to `./` in `dist/app.js`
-const index = fs.readFileSync(path.join(demoDir, "index.html"), "utf8")
-  .replace("../pkg/studio.js", "./studio.js");
-fs.writeFileSync(path.join(distDir, "index.html"), index);
+// 3. Version the browser's full dependency chain, including the engine that
+// embeds the neural character tables. Keep the standalone SDK URLs unchanged.
+function revision(files) {
+  const hash = createHash("sha256");
+  for (const file of files) hash.update(fs.readFileSync(path.join(distDir, file)));
+  return hash.digest("hex").slice(0, 16);
+}
+const asset = file => `./${file}?v=${revision([file])}`;
+const profiles = fs.readdirSync(path.join(distDir, "profiles")).sort().map(f => `profiles/${f}`);
 fs.copyFileSync(path.join(demoDir, "styles.css"), path.join(distDir, "styles.css"));
 
 const appSrc = fs.readFileSync(path.join(demoDir, "app.js"), "utf8");
 const distApp = appSrc
-  .replace('from "../pkg/tts.js"', 'from "./tts.js"')
-  .replace("fetch(`../profiles/${id}.json`)", "fetch(`./profiles/${id}.json`)")
+  .replace('from "../pkg/tts.js"', `from "${asset("tts.js")}"`)
+  .replace(/^  await init\(\);/m, `  await init(new URL("${asset("tts.wasm")}", import.meta.url));`)
+  .replace("../profiles/${id}.json", "./profiles/${id}.json?v=" + revision(profiles))
   .replace("`../overlays/${gender}.ttso`", "`./overlays/${gender}.ttso`")
-  // Give each static overlay URL its own cache key.
-  .replace(/\.\.\/overlays\/([\w-]+\.tts[no])/g, (_, file) => {
-    const url = `./overlays/${file}`;
-    const model = path.join(distDir, url);
-    if (!fs.existsSync(model)) return url;
-    const hash = createHash("sha256").update(fs.readFileSync(model)).digest("hex");
-    return `${url}?v=${hash.slice(0, 16)}`;
-  });
+  .replace(/\.\.\/overlays\/([\w-]+\.tts[no])/g, (_, file) => asset(`overlays/${file}`));
 
 if (distApp.includes("../pkg/") || distApp.includes("../profiles/") || distApp.includes("../overlays/")) {
   throw new Error("Unrewritten parent-relative path remained in dist/app.js");
 }
 fs.writeFileSync(path.join(distDir, "app.js"), distApp);
+const index = fs.readFileSync(path.join(demoDir, "index.html"), "utf8")
+  .replace("../pkg/studio.js", "./studio.js")
+  .replace("./styles.css", asset("styles.css"))
+  .replace("./app.js", asset("app.js"));
+fs.writeFileSync(path.join(distDir, "index.html"), index);
 
 // Syntax-check generated dist/app.js
 execFileSync(process.execPath, ["--check", path.join(distDir, "app.js")], { stdio: "inherit" });

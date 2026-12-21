@@ -70,6 +70,10 @@ pub struct Seg {
     pub is_phrase_tail: bool,
     pub is_closure: bool,
     pub accent_boost: f64,
+    /// Relative pitch in semitones at 15%, 50% and 85% of a vowel.
+    pub cadence: [f32; 3],
+    /// Extra time to the accent peak as a fraction of the vowel duration.
+    pub peak_delay: f64,
     pub micro_f0: f64,
     /// Index of the clause this segment belongs to, or -1 for pauses.
     pub clause_idx: i32,
@@ -110,6 +114,8 @@ impl Seg {
             is_phrase_tail: false,
             is_closure: false,
             accent_boost: 0.0,
+            cadence: [0.; 3],
+            peak_delay: 0.,
             micro_f0: 0.0,
             clause_idx: 0,
             onset_devoice: false,
@@ -478,6 +484,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
     let n_clauses = plan.clauses.len();
     let mut clause_meta: Vec<ClauseMeta> = Vec::with_capacity(n_clauses);
     let mut word_base: i32 = 0;
+    let mut sentence_syllables = 0;
     let mut token_base: i32 = 0;
     #[cfg(feature = "dev-hooks")]
     let dump_features = std::env::var("VS_FEATURES_FILE").is_ok();
@@ -506,6 +513,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
 
         for (wi, w_obj) in clause.words.iter().enumerate() {
             let n_sylls = w_obj.phones.iter().filter(|p| p.ph.is_vowel()).count().max(1);
+            sentence_syllables += n_sylls;
             // Tempo drifts from word to word: each word inherits part of the previous word's
             // pace and adds its own deviation.
             tempo_walk = 0.55 * tempo_walk + 0.835 * rng.gauss();
@@ -596,7 +604,19 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             let next_base = if i + 1 < n_phones { flat[i + 1].base } else { Ph::SIL };
             let base_is_vowel = base.is_vowel();
 
-            let [timing, pitch, level, onset] = articulation(cfg, item);
+            let [mut timing, pitch, level, onset] = articulation(cfg, item);
+            // Apply the neural teacher's rhythm to the trained tract profiles
+            // before splitting a stop into its closure, release and aspiration.
+            // Keep the player's phone-specific floors and all timing metadata.
+            if !cfg.articulation.is_empty() && !whisper {
+                const COUNT: usize = Ph::Y as usize + 1;
+                let table: &[u8; 4 * COUNT] = include_bytes!("render/timing.bin");
+                let female = cfg.gender == crate::config::Gender::Female;
+                let tail = i + 1 == n_phones && !clause.is_continuation();
+                let row = 2 * usize::from(female) + usize::from(tail);
+                let percent = table[row * COUNT + base as usize] as i8;
+                timing *= 1.0 + f64::from(percent) * 0.01 * expressiveness.min(1.);
+            }
 
             // Local pitch movement (a Gaussian bump or dip centred early in the vowel), in log
             // units (0.058 = one semitone): the phrase's main accent stands out most, other
@@ -858,7 +878,13 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 seg.stress = item.stress;
                 seg.accent_boost = accent_boost;
                 seg.micro_f0 = micro_f0;
-                seg.intrinsic_f0 = pitch;
+                // Carry the same open-vowel pitch adjustment onto the AY
+                // and AW glides when shaping trained female accents.
+                seg.intrinsic_f0 = if crate::render::cadence::enabled(cfg) {
+                    pitch + intrinsic_f0
+                } else {
+                    pitch
+                };
                 seg.clause_idx = ci_i;
                 seg.shape = Shape::Vowel;
                 seg.is_phrase_tail = is_phrase_tail_vowel;
@@ -1076,7 +1102,15 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                         _ => 1.0,
                     } * if next_is_obstruent_or_nasal { tune("cons_release", 1.0) } else { 1.0 }
                         * if item.is_word_final && next_base == Ph::HH { 0.40 } else { 1.0 };
+                    // The tongue can move directly into the following voiced
+                    // sound. Keep the closure and soften only the release.
+                    let linked = item.is_word_final
+                        && matches!(base, Ph::T | Ph::D)
+                        && matches!(next_base, Ph::W | Ph::L | Ph::R | Ph::M | Ph::N | Ph::NG | Ph::DH)
+                        && crate::render::cadence::enabled(cfg);
+                    let link = if linked { expressiveness.min(1.) } else { 0. };
                     seg_burst.s.af = st.burst_af
+                        * (1. - 0.85 * link)
                         * release
                         * crispness
                         * if intervocalic_alveolar {
@@ -1201,6 +1235,7 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                             0.0
                         };
                         seg_vot.s.ah = st.vot_ah
+                            * (1. - 0.55 * link)
                             * crispness
                             * if stressed_onset { 1.0 } else { 0.55 }
                             * if next_base == Ph::SIL { 0.60 } else { 1.0 };
@@ -1222,6 +1257,14 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                     model_ms.min(36.0 * rate_scale)
                 } else if next_is_stop && same_word_next {
                     model_ms.min(34.0 * rate_scale)
+                } else if matches!(base, Ph::P | Ph::T | Ph::K)
+                    && matches!(next_base, Ph::P | Ph::T | Ph::K)
+                    && (matches!(prev_base, Ph::S | Ph::N | Ph::F)
+                        || (next_base == Ph::T && flat.get(i + 2).is_some_and(|s| s.base == Ph::AX)))
+                {
+                    // In "first time" and "like to" shorten only the first
+                    // closure. The next word still has its full release.
+                    (model_ms * 0.68).max(18.0)
                 } else {
                     model_ms
                 };
@@ -1376,7 +1419,14 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
             if base == Ph::DH {
                 let after_vowel_glide = prev_base.is_vowel() || matches!(prev_base, Ph::L | Ph::W | Ph::Y);
                 let after_nasal_r = matches!(prev_base, Ph::M | Ph::N | Ph::NG | Ph::R);
-                if after_nasal_r {
+                let linked = item.is_word_initial && crate::render::cadence::enabled(cfg);
+                if linked && matches!(prev_base, Ph::M | Ph::N | Ph::NG) {
+                    // A nasal already supplies voicing in phrases like
+                    // "on the". Carry it into the dental constriction.
+                    seg.late_voice = 0.30 * (1. - expressiveness.min(1.));
+                } else if linked && prev_base == Ph::D {
+                    seg.late_voice = 0.60 - 0.36 * expressiveness.min(1.);
+                } else if after_nasal_r {
                     seg.late_voice = tune("dh_son_late", 0.30);
                 } else if !after_vowel_glide {
                     // After a pause or a consonant the "th" of "the", "that", "this" is not a
@@ -1435,10 +1485,15 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 seg.s.dur = (seg.s.dur * 1.08).max(50.0);
             }
 
+            // Quiet /v/ and /ð/ fall below the general noise threshold. Keep
+            // the planned release before silence and voiceless consonants.
+            // Delayed /ð/ needs its soft-stop onset to finish before any fade.
+            let soft_release = matches!(base, Ph::V | Ph::DH)
+                && seg.voiced_part < 1.0 && seg.late_voice == 0.;
             if base_is_vowel {
                 seg.s.av = (seg.s.av * effort_gain).min(1.2);
                 seg.shape = Shape::Vowel;
-            } else if seg.s.af > 0.02 {
+            } else if seg.s.af > 0.02 || soft_release {
                 seg.s.af *= crispness;
                 seg.shape = Shape::Fric;
             }
@@ -1464,9 +1519,8 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
                 seg.s.lip_s = seg.s.lip_s * stiff + v_adj2.lip_s * blend;
             }
 
-            // Lip rounding of the neighbouring vowel darkens fricative noise ("sue" vs "see")
-            // beyond any rounding the fricative already has of its own (/sh/).
-            if seg.s.af > 0.02 {
+            // Sibilants track the changing front cavity in frames.rs.
+            if (seg.s.af > 0.02 || soft_release) && !base.is_sibilant() {
                 let v_round = peek_adjacent_vowel_spec(&flat, i).lip_r;
                 let lip_darken = 1.0 - 0.16 * (v_round - seg.s.lip_r).max(0.0);
                 seg.s.fric_f1 *= lip_darken;
@@ -1550,12 +1604,22 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
         // The pause after the very last word is only a tail of silence; the others are the
         // speaker's own and follow the `pauses` setting.
         let pause_scale = if ci + 1 < n_clauses { cfg.pauses } else { 1.0 };
-        let total_pause_ms = if is_sentence_break { tune("sentence_pause_ms", 400.0) } else { pause_ms }
-            * pause_scale
+        // A quick "Yes." needs less recovery than a full thought. Count
+        // through commas so a short last clause doesn't hide a long sentence.
+        let beat = if is_sentence_break {
+            let length = sentence_syllables.min(9) as f64;
+            sentence_syllables = 0;
+            tune("sentence_pause_ms", 400.0) * (0.46 + 0.06 * length)
+        } else {
+            pause_ms
+        };
+        let total_pause_ms = beat * pause_scale
             * clamp(rate_scale, 0.82, 1.18)
             * rng.spread(tune("var_pause", 0.25) * variation);
         let breaths = cfg.breaths;
-        let has_breath = is_sentence_break && !whisper && breaths > 0.01;
+        // Skip a rushed intake. Shortening the pause also shortens the
+        // breath, while a deliberately long pause still has just one inhale.
+        let has_breath = is_sentence_break && !whisper && breaths > 0.01 && total_pause_ms >= 150.;
         let pre_phon_ms = if has_breath { (total_pause_ms * 0.14).clamp(35.0, 60.0) } else { 0.0 };
         if is_sentence_break || pause_ms > 1.0 {
             sil_end.s.dur = (total_pause_ms - pre_phon_ms).max(20.0);
@@ -1566,13 +1630,16 @@ pub fn build_timeline(plan: &Plan, cfg: &VoiceConfig) -> Timeline {
         // before phonation begins.
         if has_breath {
             let mut breath = Seg::silence();
-            breath.s.dur = 70.0 + (breaths - 0.25).max(0.0) * 435.0;
+            breath.s.dur = (70.0 + (breaths - 0.25).max(0.0) * 435.0) * pause_scale.min(1.);
             breath.s.f1 = 510.0;
             breath.s.f2 = 1490.0;
             breath.s.f3 = 2480.0;
             breath.s.b1 = 260.0;
             breath.s.b2 = 220.0;
-            breath.s.ah = 0.055 * (breaths / 0.25).powf(0.9);
+            // A light catch of breath after a short reply. Preserve
+            // deliberately audible intakes at the top of the control.
+            let effort = (total_pause_ms / 400.).min(1.).max(breaths);
+            breath.s.ah = 0.055 * (breaths / 0.25).powf(0.9) * effort * effort;
             breath.s.jaw = 0.18;
             segments.push(breath);
 
@@ -1660,5 +1727,79 @@ fn apply_duration_overrides(segments: &mut [Seg], path: &str) {
                 s.s.dur *= ms / total;
             }
         }
+    }
+}
+
+#[test]
+fn trained_phone_timing_preserves_unprofiled_and_flat_speech() {
+    let mut cfg = VoiceConfig::male();
+    cfg.variation = 0.;
+    let plan = crate::TTS::new(cfg.clone()).plan("We drove home.");
+    let lengths = |voice: &VoiceConfig| {
+        build_timeline(&plan, voice).segments.into_iter()
+            .map(|s| s.s.dur).collect::<Vec<_>>()
+    };
+    let mut trained = cfg.clone();
+    trained.articulation.insert("AX".into(), [0; 4]);
+    let original = lengths(&cfg);
+    let adjusted = lengths(&trained);
+    assert_eq!(original.len(), adjusted.len());
+    assert!(adjusted.iter().all(|d| d.is_finite() && *d > 0.));
+    assert_ne!(original, adjusted);
+    cfg.expressiveness = 0.;
+    trained.expressiveness = 0.;
+    assert_eq!(lengths(&cfg), lengths(&trained));
+    cfg.expressiveness = 1.;
+    trained.expressiveness = 1.;
+    cfg.whisper = true;
+    trained.whisper = true;
+    assert_eq!(lengths(&cfg), lengths(&trained));
+}
+
+#[test]
+fn trained_links_carry_voicing_but_respect_pauses_and_vowel_onsets() {
+    let mut cfg = VoiceConfig::female();
+    cfg.variation = 0.;
+    cfg.expressiveness = 1.;
+    let mut trained = cfg.clone();
+    trained.articulation.insert("AX".into(), [0; 4]);
+    let get = |text: &str, voice: &VoiceConfig, ph| {
+        let plan = crate::TTS::new(voice.clone()).plan(text);
+        build_timeline(&plan, voice).segments.into_iter()
+            .find(|s| s.phone == ph && (ph != Ph::T || s.shape == Shape::Burst))
+            .unwrap_or_else(|| panic!("missing {ph:?} in {text}"))
+    };
+    let delay = |text, voice| get(text, voice, Ph::DH).late_voice;
+    for text in ["In the room.", "And the book."] {
+        assert!(delay(text, &trained) < delay(text, &cfg));
+    }
+    assert_eq!(delay("In, the room.", &trained), delay("In, the room.", &cfg));
+    let burst = |text, voice| get(text, voice, Ph::T).s.af;
+    assert!(burst("It was.", &trained) < 0.2 * burst("It was.", &cfg));
+    assert_eq!(burst("It is.", &trained), burst("It is.", &cfg));
+}
+
+#[test]
+fn cross_word_stops_share_closure_after_a_cluster_or_before_reduced_to() {
+    let mut cfg = VoiceConfig::male();
+    cfg.variation = 0.;
+    cfg.expressiveness = 0.;
+    let tts = crate::TTS::new(cfg.clone());
+    let closure = |text: &str| {
+        let timeline = build_timeline(&tts.plan(text), &cfg);
+        let pair = timeline
+            .segments
+            .windows(2)
+            .find(|p| p[0].word == 1 && p[1].word == 2)
+            .unwrap();
+        assert!(pair[0].is_closure && pair[1].is_closure);
+        pair[0].s.dur
+    };
+    for (joined, full) in [
+        ("I like to read.", "I like two books."),
+        ("The first time.", "The first day."),
+    ] {
+        let ms = closure(joined);
+        assert!(ms >= 18. && ms < 0.8 * closure(full), "{joined} {ms} ms");
     }
 }

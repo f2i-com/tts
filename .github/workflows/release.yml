@@ -31,8 +31,9 @@ jobs:
 
       - name: Build self-contained tts.wasm, static site & run full test suite
         run: |
-          cargo test --release
+          cargo test --release --locked
           npm run build
+          node tools/build_tract_demo.mjs --model
           python3 tools/pack_neural.py --speech-only overlays/neural.ttsn pkg/neural-speech.ttsn
           node tests/smoke.mjs
           (cd dist && zip -r ../tts-demo-site.zip .)
@@ -44,8 +45,10 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           ASSETS="pkg/tts.wasm pkg/tts.js pkg/tts.d.ts tts-demo-site.zip"
-          ASSETS="$ASSETS overlays/neural.ttsn pkg/neural-speech.ttsn"
-          for f in overlays/male.ttso overlays/female.ttso overlays/tract.ttso demo/audio/demo_male_5mb.wav demo/audio/demo_female_5mb.wav demo/audio/demo_dialogue_5mb.wav; do
+          ASSETS="$ASSETS overlays/neural.ttsn pkg/neural-speech.ttsn pkg/neural.html"
+          ASSETS="$ASSETS pkg/tract.html pkg/tract-plus.html"
+          ASSETS="$ASSETS demo/audio/The-Last-Train-Neural.mp3 demo/audio/Neural-Phrase-Join.mp3 demo/audio/Neural-Rhythm-comparison.mp3"
+          for f in overlays/male.ttso overlays/female.ttso overlays/tract.ttso; do
             if [ -f "$f" ]; then ASSETS="$ASSETS $f"; fi
           done
           if gh release view "$TAG" >/dev/null 2>&1; then

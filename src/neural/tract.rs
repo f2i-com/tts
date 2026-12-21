@@ -100,6 +100,43 @@ impl Pole {
 const POINTS: usize = 181;
 type Curve = [f32; POINTS];
 
+// Learned log-magnitude changes at the onset and release of each vowel,
+// nasal and approximant. See tools/fit_neural_characters.py. The 62 knots
+// are six FFT bins apart, or three points on the response grid.
+fn character(m: MelFrameMeta, cfg: &VoiceConfig, out: &mut Curve) {
+    const PHONES: usize = 23;
+    const BANDS: usize = POINTS.div_ceil(3) + 1;
+    const DATA: &[u8; 6 * PHONES * 2 * BANDS] = include_bytes!("characters.bin");
+    let id = cfg.neural_character as usize;
+    if !(1..=6).contains(&id) || cfg.neural_amount <= 0.0 {
+        return;
+    }
+    let phone = match m.ph {
+        ph if ph.is_vowel() => ph as usize - Ph::IY as usize,
+        Ph::M | Ph::N | Ph::NG | Ph::L | Ph::R | Ph::W | Ph::Y => {
+            16 + m.ph as usize - Ph::M as usize
+        }
+        _ => return,
+    };
+    let offset = ((id - 1) * PHONES + phone) * 2 * BANDS;
+    let (start, end) = DATA[offset..offset + 2 * BANDS].split_at(BANDS);
+    // One signed unit is 0.05 dB. Vocos predicts natural log magnitude.
+    let scale = cfg.neural_amount as f32 * (std::f32::consts::LN_10 / 400.0);
+    let gain = |k: usize| {
+        let a = start[k] as i8 as f32;
+        let b = end[k] as i8 as f32;
+        (a + m.u * (b - a)) * scale
+    };
+    let mut left = gain(0);
+    for (i, group) in out.chunks_mut(3).enumerate() {
+        let right = gain(i + 1);
+        for (j, g) in group.iter_mut().enumerate() {
+            *g += left + (right - left) * (j as f32 / 3.0);
+        }
+        left = right;
+    }
+}
+
 fn response(
     m: MelFrameMeta,
     cfg: &VoiceConfig,
@@ -137,6 +174,20 @@ fn response(
             let old = base[i].log_peak(x);
             let new = target.as_ref().map_or(old, |p| p[i].log_peak(x));
             *g += 1.35 * (new - old) + accent * contrast[i] * new;
+        }
+    }
+    character(m, cfg, out);
+    // Two broad shelves on voiced harmonics. Leave frication, silence
+    // and the phase predicted by the vocoder intact. Each is about 6 dB
+    // at full scale before the shared resonance and voicing limits.
+    if cfg.neural_brightness != 0.0 || cfg.neural_weight != 0.0 {
+        let body = cfg.neural_weight as f32 * 0.69;
+        let presence = cfg.neural_brightness as f32 * 0.69;
+        for (k, g) in out.iter_mut().enumerate() {
+            let hz = k as f32 * (2.0 * SAMPLE_RATE as f32 / N_FFT as f32);
+            let low = 1.0 / (1.0 + (hz / 490.0).powi(2));
+            let high = 1.0 - 1.0 / (1.0 + (hz / 1850.0).powi(2));
+            *g += body * low + presence * high;
         }
     }
     // Limit combined changes to +/-10 dB and roll off above 7.5 kHz.
@@ -203,6 +254,48 @@ mod tests {
             assert!(row[..N_BINS].iter().all(|g| g.abs() <= 1.151));
         }
         spec[2 * N_BINS..3 * N_BINS].to_vec()
+    }
+
+    #[test]
+    fn timbre_is_continuous_bounded_and_specific_to_voiced_speech() {
+        for mut cfg in [VoiceConfig::male(), VoiceConfig::female()] {
+            let plain = spectrum(&cfg, Ph::IY);
+            for id in 1..=6 {
+                cfg.neural_character = id as f64;
+                cfg.neural_amount = 0.;
+                assert_eq!(spectrum(&cfg, Ph::IY), plain);
+                cfg.neural_amount = 1.;
+                assert_ne!(spectrum(&cfg, Ph::IY), plain);
+                for ph in [Ph::IY, Ph::OW, Ph::M, Ph::Y] {
+                    let curve = |u| {
+                        let mut out = [0.; POINTS];
+                        character(MelFrameMeta { u, ..frame(ph) }, &cfg, &mut out);
+                        out
+                    };
+                    let (start, mid, end) = (curve(0.), curve(0.5), curve(1.));
+                    for j in 0..POINTS {
+                        assert!((mid[j] - 0.5 * (start[j] + end[j])).abs() < 1e-6);
+                        assert!(mid[j].abs() < 0.70);
+                    }
+                }
+                assert_eq!(spectrum(&cfg, Ph::S), vec![0.; N_BINS]);
+                assert_eq!(spectrum(&cfg, Ph::SIL), vec![0.; N_BINS]);
+            }
+        }
+    }
+
+    #[test]
+    fn brightness_and_weight_shape_different_bands() {
+        let mut cfg = VoiceConfig::female();
+        let base = spectrum(&cfg, Ph::AA);
+        cfg.neural_weight = 1.;
+        let full = spectrum(&cfg, Ph::AA);
+        cfg.neural_weight = 0.;
+        cfg.neural_brightness = 1.;
+        let bright = spectrum(&cfg, Ph::AA);
+        assert!(full[10] - base[10] > 0.4 && full[160] - base[160] < 0.1);
+        assert!(bright[160] - base[160] > 0.4 && bright[10] - base[10] < 0.1);
+        assert_eq!(spectrum(&cfg, Ph::SH), vec![0.; N_BINS]);
     }
 
     #[test]

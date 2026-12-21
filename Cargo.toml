@@ -1,6 +1,6 @@
 [package]
 name = "tts"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 license = "Apache-2.0"
 homepage = "https://tts.computer"
@@ -17,6 +17,8 @@ crate-type = ["cdylib", "rlib"]
 # through the VS_TUNE environment variable, and a few VS_*_FILE variables read or write
 # files. Off by default: a library should not listen to the environment.
 dev-hooks = []
+# A separate speech-only WebAssembly entry point for the compact offline player.
+compact-player = []
 
 [profile.release]
 opt-level = 3

@@ -564,12 +564,35 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
     let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(timeline.segments.len());
     let mut seg_cursor = 0.0f64;
 
-    for seg in &timeline.segments {
+    for (index, seg) in timeline.segments.iter().enumerate() {
         let s = &seg.s;
         let n_f = ((s.dur / FRAME_MS + 0.5).floor() as i64).max(1) as usize;
         let seg_dur_sec = n_f as f64 * FRAME_SEC;
         let c_idx = seg.clause_idx;
         let first_frame = frames.len();
+
+        // A tongue groove can be held while the lips move independently.
+        // Track the extra lip protrusion at both ends of the sibilant.
+        // Stop the gesture at a pause, even if the next vowel is close.
+        let (mut carry, mut anticipate) = (0., 0.);
+        if seg.phone.is_sibilant() {
+            if let Some(prev) = timeline.segments[..index].last() {
+                if prev.phone.is_vowel() {
+                    carry = (prev.glide.as_ref().unwrap_or(&prev.s).lip_r - s.lip_r).max(0.);
+                }
+            }
+            let mut lead = 1.;
+            for next in &timeline.segments[index + 1..] {
+                if next.phone == Ph::SIL || lead <= 0. {
+                    break;
+                }
+                if next.phone.is_vowel() || matches!(next.phone, Ph::W | Ph::R) {
+                    anticipate = lead * (next.s.lip_r - s.lip_r).max(0.);
+                    break;
+                }
+                lead -= next.s.dur / 120.;
+            }
+        }
 
         if c_idx >= 0 && (c_idx as usize) < clause_spans.len() {
             let cs = &mut clause_spans[c_idx as usize];
@@ -585,7 +608,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                     0.075 * (seg.accent_boost / 0.35).clamp(0.0, 1.0)
                 } else { 0.0 };
                 cs.accents.push(Accent {
-                    t_peak: seg_cursor + seg_dur_sec * (peak_at + delay),
+                    t_peak: seg_cursor + seg_dur_sec * (peak_at + delay + seg.peak_delay),
                     amp: seg.accent_boost,
                     sigma: (seg_dur_sec * 0.72).clamp(0.068, 0.105),
                 });
@@ -598,6 +621,11 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
             } else {
                 0.5
             };
+            // The short cavity in front of the teeth lengthens as the
+            // lips round. Its two noise peaks move together throughout /s/.
+            let rounding = (carry * (1. - u).powi(2) + anticipate * (0.25 + 0.75 * u))
+                .min(carry.max(anticipate));
+            let front = 1. - 0.16 * rounding;
             let g = match seg.glide {
                 Some(_) => diphthong_glide(seg.phone, u),
                 None => 0.0,
@@ -665,11 +693,23 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
             } else if seg.shape == Shape::Fric {
                 let s_u = (PI * u).sin().max(0.0);
                 let f_env = fric_edge + (fric_peak - fric_edge) * if fric_pow == 1.0 { s_u } else { s_u.powf(fric_pow) };
-                seg_af *= f_env;
+                // Keep one air jet through a continuous /s/ or /z/ pair
+                // such as "is still". Retain both outer edges.
+                let adjacent = if u < 0.5 { index.wrapping_sub(1) } else { index + 1 };
+                let shared = matches!(seg.phone, Ph::S | Ph::Z)
+                    && crate::render::cadence::enabled(cfg)
+                    && timeline.segments.get(adjacent).is_some_and(|other|
+                        other.word != seg.word && other.clause_idx == seg.clause_idx
+                        && matches!(other.phone, Ph::S | Ph::Z));
+                seg_af *= if shared { f_env.max(0.82) } else { f_env };
                 if seg.voiced_part < 1.0 {
                     // the voice dies away over 30% of the sound around the given point
                     let fade = clamp((seg.voiced_part + 0.15 - u) / 0.30, 0.0, 1.0);
                     seg_av *= fade;
+                    if matches!(seg.phone, Ph::V | Ph::DH) {
+                        // A little more air at the constriction as voicing subsides.
+                        seg_af *= 1. + 0.65 * (1. - fade);
+                    }
                     // (... and with it what of the voice comes through the closed-off mouth)
                     seg_avb *= 1.0 - zv_bar * (1.0 - fade);
                 }
@@ -701,7 +741,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                 let on = smoothstep(t_ms / 16.0);
                 seg_av *= 0.65 + 0.35 * on;
             } else if seg.word_onset && t_ms < 15.0 {
-                let dip = tune("xword_dip", if female { 0.0 } else { tune("xword_dip_m", 0.18) });
+                let dip = tune("xword_dip", if female { 0.16 } else { tune("xword_dip_m", 0.18) });
                 if dip > 0.0 {
                     let on = smoothstep(t_ms / 14.0);
                     seg_av *= (1.0 - dip) + dip * on;
@@ -765,10 +805,10 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                     } else {
                         1.0 + (formant_scale - 1.0) * 0.65
                     };
-                    clamp(s.fric_f1 * fs_mult, 600.0, 9500.0)
+                    clamp(s.fric_f1 * fs_mult * front, 600.0, 9500.0)
                 },
                 fric_b1: s.fric_b1 * formant_scale,
-                fric_f2: clamp(s.fric_f2 * (1.0 + (formant_scale - 1.0) * 0.60), 1200.0, 10200.0),
+                fric_f2: clamp(s.fric_f2 * (1.0 + (formant_scale - 1.0) * 0.60) * front, 1200.0, 10200.0),
                 fric_b2: s.fric_b2 * formant_scale,
                 fric_g1: s.fric_g1,
                 fric_g2: s.fric_g2,
@@ -790,7 +830,7 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
                 t_h: mix(s.t_h, |e| e.t_h),
                 t_f: mix(s.t_f, |e| e.t_f),
                 t_tip: mix(s.t_tip, |e| e.t_tip),
-                lip_r: mix(s.lip_r, |e| e.lip_r),
+                lip_r: (mix(s.lip_r, |e| e.lip_r) + rounding).min(1.),
                 lip_s: mix(s.lip_s, |e| e.lip_s),
                 lip_c: s.lip_c,
                 velum: seg_velum,
@@ -1231,6 +1271,10 @@ pub fn rasterize(timeline: &Timeline, cfg: &VoiceConfig) -> Vec<Frame> {
         frames[i].f0 = frames[i - 1].f0 + (frames[i].f0 - frames[i - 1].f0) * 0.35;
     }
 
+    if crate::render::cadence::enabled(cfg) {
+        crate::render::cadence::shape(&mut frames, &timeline.segments, &bounds, cfg);
+    }
+
     let v_junc = tune("v_junc", 0.0);
     if v_junc > 0.0 {
         for (k, seg) in timeline.segments.iter().enumerate() {
@@ -1486,6 +1530,72 @@ fn laugh_while_speaking(mut frames: Vec<Frame>, sentence_end: &[bool], cfg: &Voi
 mod tests {
     use super::*;
     use crate::{timeline::build_timeline, TTS};
+
+    #[test]
+    fn quiet_fricatives_trade_voicing_for_air_before_pauses_and_voiceless_sounds() {
+        for cfg in [VoiceConfig::male(), VoiceConfig::female()] {
+            let tts = TTS::new(cfg.clone());
+            for (text, phone) in [
+                ("Leave.", Ph::V),
+                ("Leave town.", Ph::V),
+                ("Breathe.", Ph::DH),
+                ("Breathe slowly.", Ph::DH),
+            ] {
+                let mut timeline = build_timeline(&tts.plan(text), &cfg);
+                let release = |t: &Timeline| {
+                    rasterize(t, &cfg).into_iter().rfind(|f| f.phone == phone).unwrap()
+                };
+                let faded = release(&timeline);
+                // Keep the same noise envelope and timing, disabling just the fade.
+                let seg = timeline.segments.iter_mut().find(|s| s.phone == phone).unwrap();
+                assert!(seg.s.af < 0.02 && seg.voiced_part < 1., "{text}");
+                seg.voiced_part = 1.;
+                let held = release(&timeline);
+                assert!(faded.av < 0.5 * held.av && faded.avb < 0.5 * held.avb, "{text}");
+                assert!(held.af > 0. && faded.af > 1.2 * held.af, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_fricatives_allow_delayed_th_to_open_before_a_voiceless_sound() {
+        let cfg = VoiceConfig::female();
+        let mut plan = TTS::new(cfg.clone()).plan("The cat.");
+        // Elide the schwa so /ð/ has both a delayed onset and a following /k/.
+        plan.clauses[0].words[0].phones.truncate(1);
+        let timeline = build_timeline(&plan, &cfg);
+        let th = timeline.segments.iter().find(|s| s.phone == Ph::DH).unwrap();
+        assert!(th.late_voice > 0. && th.voiced_part < 1.);
+        let frames = rasterize(&timeline, &cfg);
+        let mut onset = frames.iter().filter(|f| f.phone == Ph::DH);
+        let first = onset.next().unwrap();
+        let last = onset.next_back().unwrap();
+        assert_eq!((first.av, first.af), (0., 0.));
+        assert!(last.av > 0.1 && last.af > 0.);
+    }
+
+    #[test]
+    fn sibilant_peaks_follow_lip_motion_and_stop_at_a_pause() {
+        for cfg in [VoiceConfig::male(), VoiceConfig::female()] {
+            let tts = TTS::new(cfg);
+            let peaks = |text| {
+                let speech = tts.speak(text);
+                let mut hiss = speech.frames.iter().filter(|f| f.phone == Ph::S);
+                let first = hiss.next().unwrap();
+                let last = hiss.last().unwrap();
+                [[first.fric_f1, first.fric_f2], [last.fric_f1, last.fric_f2]]
+            };
+            let see = peaks("See.");
+            let sue = peaks("Sue.");
+            let goose = peaks("Goose.");
+            for band in 0..2 {
+                assert!(sue[1][band] < 0.95 * sue[0][band]);
+                assert!(sue[1][band] < see[1][band]);
+                assert!(goose[0][band] < goose[1][band]);
+            }
+            assert_eq!(peaks("Yes. Ooh!"), peaks("Yes. Eat!"));
+        }
+    }
 
     #[test]
     fn sentence_fit_stays_at_the_voiced_edges() {

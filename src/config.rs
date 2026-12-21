@@ -108,6 +108,16 @@ pub struct VoiceConfig {
     pub air: f64,
     /// 0..1 mix of the learned, frame-dependent physical speech filter.
     pub tract_detail: f64,
+    /// 0..1 blend towards the other trained neural speaker (up to 32%).
+    pub neural_blend: f64,
+    /// Neural timbre index. 0 keeps the base, 1..6 select a learned character.
+    pub neural_character: f64,
+    /// 0..1 strength of the selected character's learned neural timbre.
+    pub neural_amount: f64,
+    /// -1..1 change to the upper harmonics of voiced neural speech.
+    pub neural_brightness: f64,
+    /// -1..1 change to the low harmonics of voiced neural speech.
+    pub neural_weight: f64,
     /// 0..1 - how much the speaker is laughing while speaking. A little is a smile in the
     /// voice (lips spread, pitch up, breath in it); more, and the laugh breaks into the
     /// stressed vowels, which are drawn out and shake with it ("I ca-ha-han't believe it").
@@ -263,6 +273,11 @@ impl VoiceConfig {
             pitch_coupling: 0.0,
             air: DEFAULT_AIR,
             tract_detail: 0.0,
+            neural_blend: 0.0,
+            neural_character: 0.0,
+            neural_amount: 1.0,
+            neural_brightness: 0.0,
+            neural_weight: 0.0,
             laughter: 0.0,
             creak: 0.5,
             closure: MALE_CLOSURE,
@@ -330,6 +345,11 @@ impl VoiceConfig {
             "pitchCoupling" => &mut self.pitch_coupling,
             "air" => &mut self.air,
             "tractDetail" => &mut self.tract_detail,
+            "neuralBlend" => &mut self.neural_blend,
+            "neuralCharacter" => &mut self.neural_character,
+            "neuralAmount" => &mut self.neural_amount,
+            "neuralBrightness" => &mut self.neural_brightness,
+            "neuralWeight" => &mut self.neural_weight,
             "closure" => &mut self.closure,
             "laughter" => &mut self.laughter,
             "creak" => &mut self.creak,
@@ -376,6 +396,11 @@ impl VoiceConfig {
         self.pitch_coupling = clamp_setting(self.pitch_coupling, 0.0, 1.0);
         self.air = clamp_setting(self.air, 0.0, 1.0);
         self.tract_detail = clamp_setting(self.tract_detail, 0.0, 1.0);
+        self.neural_blend = clamp_setting(self.neural_blend, 0.0, 1.0);
+        self.neural_character = clamp_setting(self.neural_character, 0.0, 6.0).round();
+        self.neural_amount = clamp_setting(self.neural_amount, 0.0, 1.0);
+        self.neural_brightness = clamp_setting(self.neural_brightness, -1.0, 1.0);
+        self.neural_weight = clamp_setting(self.neural_weight, -1.0, 1.0);
         self.laughter = clamp_setting(self.laughter, 0.0, 1.0);
         self.creak = clamp_setting(self.creak, 0.0, 1.0);
         self.closure = clamp_setting(self.closure, 0.0, 1.0);
@@ -606,11 +631,12 @@ impl Default for VoiceConfig {
 }
 
 /// Names of the numeric settings, as [`VoiceConfig::number_mut`] takes them.
-pub const NUMBER_SETTINGS: [&str; 27] = [
+pub const NUMBER_SETTINGS: [&str; 32] = [
     "pitchHz", "tractLengthCm", "speed", "warmth", "chestResonance", "breathiness", "nasality", "roughness",
     "crispness", "expressiveness", "vibrato", "volume", "variation", "bass", "presence", "brightness",
     "pauses", "breaths", "openQuotient", "subglottal", "room", "pitchCoupling", "air", "closure",
     "laughter", "creak", "tractDetail",
+    "neuralBlend", "neuralCharacter", "neuralAmount", "neuralBrightness", "neuralWeight",
 ];
 
 /// A built-in voice: one of the two plain voices with a few settings changed, so that

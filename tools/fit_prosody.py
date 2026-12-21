@@ -6,6 +6,8 @@ Build the native feature exporter with:
 A reference directory holds lines.json (a list of English sentences) with
 male_000.wav, female_000.wav, etc. Use clean, matched recordings. No audio
 or new layers are stored in the updated model. Requires numpy, scipy and soundfile.
+Pass --prosody-only to train timing, pitch and energy without changing the
+PostNet's spectral balance.
 """
 from __future__ import annotations
 
@@ -571,6 +573,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prosody-only", action="store_true",
+                      help="Fit duration, pitch and energy while keeping all spectral weights fixed")
     mode.add_argument("--emphasis", action="store_true",
                       help="Fit pitch and energy changes between neighbouring vowels")
     mode.add_argument("--vowel-dynamics", action="store_true",
@@ -596,7 +600,8 @@ def main():
             result = fit(base, features, targets, weights, rhythm, amounts=(0., 0., .42), ridge=.03)
         else:
             result = fit(base, features, targets, weights, rhythm)
-            fit_postnet(result, work, args.references, keys)
+            if not args.prosody_only:
+                fit_postnet(result, work, args.references, keys)
     with args.output.open("xb") as out:
         out.write(result)
     print(f"Wrote {args.output} ({len(result)} bytes)")

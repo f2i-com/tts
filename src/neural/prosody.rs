@@ -4,7 +4,7 @@ use crate::plan::{Clause, Plan, Weight, MINOR_BREAK};
 use crate::timeline::Rng;
 use crate::VoiceConfig;
 
-const MAX_WORDS: usize = 24;
+const MAX_WORDS: usize = 32;
 const CONTINUATION: usize = 41;
 const STATEMENT: usize = 42;
 const WH_QUESTION: usize = 43;
@@ -397,9 +397,20 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
-    pub fn advance(&mut self, rng: &mut Rng, cfg: &VoiceConfig) {
+    pub fn advance(&mut self, rng: &mut Rng, cfg: &VoiceConfig, from: &[TokMeta], to: &[TokMeta]) {
         let mut draw = || (2.0 * rng.uniform() - 1.0) * cfg.variation;
+        let previous = self.pitch;
         self.pitch = 0.30 * self.pitch + 1.2 * draw() as f32; // semitones
+        // A repeated phrase has almost the same learned contour. If the
+        // next register would land very close, give it a small contrast
+        // directed back through the centre so repeated calls cannot drift.
+        let separation = 1.1 * cfg.variation as f32;
+        if (self.pitch - previous).abs() < separation
+            && from.len() == to.len()
+            && from.iter().zip(to).all(|(a, b)| a.feats == b.feats && a.punc == b.punc)
+        {
+            self.pitch = if previous > 0.0 { previous - separation } else { previous + separation };
+        }
         self.rate = 0.25 * self.rate + 0.040 * draw() as f32 + 0.012 * self.pitch;
         self.pause = 0.32 * draw();
     }
@@ -451,6 +462,23 @@ pub(super) fn chunks(plan: &Plan) -> Vec<Vec<TokMeta>> {
         let len = clause.words.len();
         if len == 0 {
             continue;
+        }
+        // A window boundary adds a vocoder tail and a fresh onset. If the
+        // next stretch of speech won't fit, put that extra time at the
+        // written comma/semicolon, not at a weak internal phrase break.
+        if group_words > 0 && plan.clauses[ci - 1].punc != MINOR_BREAK {
+            let mut needed = group_words;
+            for next in &plan.clauses[ci..] {
+                needed += next.words.len();
+                if needed > MAX_WORDS {
+                    groups.push(std::mem::take(&mut tokens));
+                    group_words = 0;
+                    break;
+                }
+                if next.punc != MINOR_BREAK {
+                    break;
+                }
+            }
         }
         let width = len.div_ceil(len.div_ceil(MAX_WORDS));
         for (part, words) in clause.words.chunks(width).enumerate() {
@@ -573,6 +601,23 @@ impl TokMeta {
 mod tests {
     use super::*;
     use crate::{plan::build_plan, Lexicon};
+
+    #[test]
+    fn repeated_phrases_have_bounded_register_contrast_unless_variation_is_off() {
+        let groups = chunks(&build_plan("Wait here. Wait here.", &Lexicon::new()));
+        let mut cfg = VoiceConfig::female();
+        let mut rng = Rng::new(37, "Wait here.");
+        for variation in [0., 0.5, 1.] {
+            cfg.variation = variation;
+            let mut delivery = Delivery::default();
+            for _ in 0..30 {
+                let before = delivery.pitch;
+                delivery.advance(&mut rng, &cfg, &groups[0], &groups[1]);
+                assert!(delivery.pitch.abs() <= 1.72 * variation as f32);
+                assert!((delivery.pitch - before).abs() >= variation as f32);
+            }
+        }
+    }
 
     #[test]
     fn short_confirmations_stay_close_but_choices_keep_their_break() {
@@ -918,8 +963,23 @@ mod tests {
     }
 
     #[test]
+    fn keep_unpunctuated_joins_in_one_window() {
+        let sentence = "You walked all the way to the station in the pouring rain, found out the trains weren't running and then walked back again without even thinking to call me?";
+        let lex = Lexicon::new();
+        let groups = chunks(&build_plan(sentence, &lex));
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].iter().any(|t| t.punc == MINOR_BREAK));
+        let longer = format!("I want to make sure I understand this, {sentence}");
+        let groups = chunks(&build_plan(&longer, &lex));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].last().unwrap().punc, ',');
+        assert_eq!(groups[1].last().unwrap().punc, '?');
+    }
+
+    #[test]
     fn long_single_clause_keeps_indices_and_final_question() {
-        let plan = build_plan(&("red ".repeat(49) + "blue?"), &Lexicon::new());
+        let count = 2 * MAX_WORDS + 2;
+        let plan = build_plan(&("red ".repeat(count - 1) + "blue?"), &Lexicon::new());
         let groups = chunks(&plan);
         assert_eq!(groups.len(), 3);
         let mut indices = Vec::new();
@@ -929,7 +989,7 @@ mod tests {
             assert!(words.iter().all(|t| t.clause_idx == 0));
             indices.extend(words.iter().map(|t| t.word_idx));
         }
-        assert_eq!(indices, (0..50).collect::<Vec<_>>());
+        assert_eq!(indices, (0..count as i32).collect::<Vec<_>>());
         assert_eq!(groups[0].last().unwrap().punc, MINOR_BREAK);
         assert_eq!(groups[2].last().unwrap().feats[0], 44);
     }

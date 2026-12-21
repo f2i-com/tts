@@ -1,5 +1,6 @@
 {
   "gender": "male",
+  "neuralCharacter": 1,
   "pitchHz": 117,
   "tractLengthCm": 17.05,
   "speed": 0.925,

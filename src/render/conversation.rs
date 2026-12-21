@@ -28,6 +28,38 @@ fn model() -> &'static Model {
     })
 }
 
+/// Learn the remaining difference from the neural reading at a word level.
+/// See tools/fit_phrasing.py. Follow the two speakers' different comma habits.
+fn phrasing(row: &[f32; 52], cfg: &VoiceConfig, amount: f32) -> [f32; 7] {
+    // Fade in for 7..12 words. A continued sentence has a separate
+    // contour on each side of the boundary, even for a brief first clause.
+    let strength = row[34].max(row[31]).max(row[32]).max(0.) * amount;
+    if strength == 0. || cfg.articulation.is_empty() {
+        return [0.; 7];
+    }
+    let data: &[u8; 2 * 7 * 56] = include_bytes!("phrasing.bin");
+    let offset = if cfg.gender == Gender::Female { 7 * 56 } else { 0 };
+    let mut x = [0.; 56];
+    x[..52].copy_from_slice(row);
+    let arch = 1. - row[35] * row[35];
+    x[52] = arch * row[32];
+    x[53] = arch * row[31];
+    x[54] = row[27] * row[32];
+    x[55] = row[25] * row[31];
+    let mut result = [0.; 7];
+    for (i, out) in result.iter_mut().enumerate() {
+        let start = offset + i * 56;
+        let mut dot = 0.;
+        for j in 0..56 {
+            dot += x[j] * data[start + j] as i8 as f32;
+        }
+        let scale = [0.004, 0.004, 0.008, 0.02, 0.02, 0.02, 0.02][i];
+        let bound = [0.12, 0.15, 0.76, 1.6, 1.6, 1.6, 1.4][i];
+        *out = (scale * dot).clamp(-bound, bound) * strength;
+    }
+    result
+}
+
 /// Schedule the changes before rasterization. Word, phone, mouth and audio
 /// clocks therefore agree, including when the caller streams small chunks.
 pub(crate) fn schedule(plan: &Plan, segments: &mut [Seg], cfg: &VoiceConfig) -> Vec<[f32; 8]> {
@@ -55,31 +87,38 @@ pub(crate) fn schedule(plan: &Plan, segments: &mut [Seg], cfg: &VoiceConfig) -> 
         let h = net.first.forward(&x).map(f32::tanh);
         let h = net.second.forward(&h).map(f32::tanh);
         let y = net.output.forward(&h);
+        let phrase = phrasing(row, cfg, amount);
         let duration = (0.038 * y[0] + 0.033 * y[10] + 0.018).clamp(-0.15, 0.20) * amount;
         while pos < segments.len() && segments[pos].word < index as i32 {
             pos += 1;
         }
+        let start = pos;
         while pos < segments.len() && segments[pos].word == index as i32 {
             let s = &mut segments[pos];
             // Let vowels carry most of the change. Protect the burst and
             // aspiration intervals of short stop consonants.
             if s.shape != crate::timeline::Shape::Burst {
                 let weight = if s.phone.is_vowel() { 1.15 } else { 0.65 };
-                s.s.dur *= f64::from(duration * weight).exp();
+                let shift = if s.phone.is_vowel() { phrase[0] } else { phrase[1] };
+                s.s.dur *= f64::from(duration * weight + shift).exp();
             }
             pos += 1;
+        }
+        if super::cadence::enabled(cfg) {
+            super::cadence::schedule(segments, start, pos, row, cfg);
         }
         // Only the pause after a real, non-terminal comma. Leave script
         // pauses, ellipses, breath intakes and the final tail untouched.
         if row[27] == 1. && row[41] == 1. && index + 1 < count && cfg.pauses > 0. {
             if let Some(s) = segments.get_mut(pos).filter(|s| s.word == -1) {
-                s.s.dur *= f64::from((1.02 * y[1]).clamp(-0.4, 1.20) * amount).exp();
+                let pause = (1.02 * y[1]).clamp(-0.4, 1.20) * amount + phrase[2];
+                s.s.dur *= f64::from(pause.clamp(-0.4, 1.20)).exp();
             }
         }
         let mut curve = [0.; 8];
         for k in 0..3 {
-            curve[k] = (0.62 * y[k + 2]).clamp(-2.7, 2.7) * amount;
-            curve[k + 3] = (0.62 * y[k + 5]).clamp(-1.9, 1.9) * amount;
+            curve[k] = ((0.62 * y[k + 2]).clamp(-2.7, 2.7) * amount + phrase[3 + k]).clamp(-3., 3.);
+            curve[k + 3] = ((0.62 * y[k + 5]).clamp(-1.9, 1.9) * amount + phrase[6]).clamp(-2.5, 2.5);
         }
         // Matching point estimates alone flattens the vowels. Separately
         // fit pitch span, movement over 50 ms and the final release.
@@ -186,6 +225,36 @@ pub(crate) fn shape(frames: &mut [Frame], curves: &[[f32; 8]]) {
 mod tests {
     use super::*;
     use crate::{timeline::build_timeline, TTS};
+
+    #[test]
+    fn phrasing_follows_the_sentence_and_preserves_manual_controls() {
+        let mut cfg = VoiceConfig::female();
+        let tts = TTS::new(cfg.clone());
+        let line = tts.plan("By noon, we could see the boats. We waved.");
+        let rows = line.cues();
+        assert!(rows.iter().all(|r| phrasing(r, &cfg, 1.) == [0.; 7]));
+        cfg.articulation.insert("AE".into(), [0; 4]);
+        // The brief opening clause still needs a pause before the main one.
+        let comma = phrasing(&rows[1], &cfg, 1.);
+        assert!(comma[2] < 0.);
+        assert_eq!(phrasing(&rows[1], &cfg, 0.5), comma.map(|x| x * 0.5));
+        assert_eq!(phrasing(rows.last().unwrap(), &cfg, 1.), [0.; 7]);
+        let long = tts.plan("She could hear the music from the other side of the river.");
+        let long_rows = long.cues();
+        for row in &long_rows {
+            assert_eq!(phrasing(row, &cfg, 0.), [0.; 7]);
+            let y = phrasing(row, &cfg, 1.);
+            assert!(y.iter().all(|x| x.is_finite()));
+            assert!(y[0].abs() <= 0.12 && y[1].abs() <= 0.15);
+            assert!(y[3..6].iter().any(|x| *x != 0.));
+        }
+        cfg.pauses = 0.;
+        let time = build_timeline(&line, &cfg);
+        let start = time.segments.iter().rposition(|s| s.word == 1).unwrap();
+        // The timeline retains the 20 ms minimum closure with pauses off.
+        assert_eq!(time.segments[start + 1].s.dur, 20.);
+        assert_eq!(time.segments[start + 2].word, 2);
+    }
 
     #[test]
     fn changes_timing_and_tone_without_binding_them_to_the_shape_of_the_folds() {

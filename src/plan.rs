@@ -606,10 +606,10 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
 
         // Wh-questions ("Where did you go?", "At what time?") and choice questions ("tea or coffee?")
         // fall at the end; yes/no questions, negative questions ("Isn't that interesting?"), tag
-        // questions (", isn't it?") and short echo questions ("Really?") rise.
+        // questions (", isn't it?") and short echo questions ("Really?", "What?") rise.
         let follows_comma = clauses.last().is_some_and(|c: &Clause| c.punc == ',');
         let is_yes_no = punc == '?'
-            && !expanded.iter().take(3).any(|(w, _)| is_wh_word(w))
+            && (expanded.len() == 1 || !expanded.iter().take(3).any(|(w, _)| is_wh_word(w)))
             && !expanded
                 .iter()
                 .enumerate()
@@ -645,7 +645,10 @@ pub fn build_plan(raw_text: &str, lex: &Lexicon) -> Plan {
                 phones = vec![Phone::new(Ph::EY, 1)];
             } else if next_word.is_some() && !is_container {
                 let next_starts_vowel = expanded[wi + 1].1.first().is_some_and(|p| p.ph.is_vowel());
-                if !lex.is_user_word(w) {
+                // Use the dictionary vowel after a pause or an r-coloured
+                // vowel so "hour or two" doesn't run two /ɚ/ sounds together.
+                let full_or = w == "or" && words.last().and_then(|w| w.phones.last()).is_none_or(|p| p.ph == Ph::ER);
+                if !lex.is_user_word(w) && !full_or {
                     if let Some(weak) = weak_form(w, next_starts_vowel, wi == 0) {
                         phones = weak;
                     }
@@ -784,9 +787,27 @@ mod tests {
     }
 
     #[test]
+    fn adjective_stems_keep_their_sounds() {
+        assert_eq!(arpabet("amateurish"), "AE1 M AX0 T ER2 IH0 SH");
+        assert_eq!(arpabet("sinews"), "S IH1 N Y UW0 Z");
+        assert_eq!(arpabet("sinewy"), "S IH1 N Y UW0 IY0");
+        assert_eq!(arpabet("sinuous"), "S IH1 N Y UW0 AX0 S");
+        assert_eq!(arpabet("springy"), "S P R IH1 NG IY0");
+        assert_eq!(arpabet("tangier"), "T AE1 NG IY0 ER0");
+        assert_eq!(arpabet("clinginess"), "K L IH1 NG IY0 N AX0 S");
+        // A blanket -ngy spelling rule would break these.
+        assert_eq!(arpabet("stingy"), "S T IH1 N JH IY0");
+        assert_eq!(arpabet("spongy"), "S P AH1 N JH IY0");
+    }
+
+    #[test]
     fn casual_words_and_drawn_out_spellings() {
         // greetings and talk that the dictionary lacks
         assert_eq!(arpabet("hiya"), "HH AY1 Y AX0");
+        assert_eq!(arpabet("mmhmm"), arpabet("mhm"));
+        assert_eq!(arpabet("mmhm"), arpabet("mhm"));
+        assert_eq!(arpabet("lemme see"), "L EH1 M IY0 | S IY1");
+        assert_eq!(arpabet("kinda nice"), "K AY1 N D AX0 | N AY1 S");
         assert_eq!(arpabet("G'day mate"), "G AX0 D EY1 | M EY1 T");
         assert_eq!(arpabet("let's get outta here"), "L EH1 T S | G EH1 T | AW1 T AX0 | HH IH1 R");
         assert!(arpabet("c'mon y'know").starts_with("K AX0 M AA1 N | Y AX0 N OW1"), "{}", arpabet("c'mon y'know"));
@@ -815,6 +836,9 @@ mod tests {
         assert!(build_plan("Isn't that interesting?", &lex).clauses[0].is_yes_no_question);
         assert!(build_plan("It is cold, isn't it?", &lex).clauses[1].is_yes_no_question);
         assert!(build_plan("Really?", &lex).clauses[0].is_yes_no_question);
+        let echo = build_plan("What? What did you say?", &lex);
+        assert!(echo.clauses[0].is_yes_no_question);
+        assert!(!echo.clauses[1].is_yes_no_question);
         assert!(!build_plan("At what time does it start?", &lex).clauses[0].is_yes_no_question);
         assert!(!build_plan("Do you want tea or coffee?", &lex).clauses[0].is_yes_no_question);
         for text in ["Would you prefer tea, juice, or coffee?", "Will you walk, or should I call a cab?"] {
@@ -854,6 +878,20 @@ mod tests {
         assert_eq!(arpabet("the dog"), "DH AX0 | D AO1 G");
         // clause-final function words keep their stress
         assert_eq!(arpabet("what is it"), "W AA1 T | IH0 Z | IH1 T");
+    }
+
+    #[test]
+    fn or_keeps_a_distinct_vowel_after_a_pause_or_r_coloured_vowel() {
+        assert_eq!(arpabet("hour or two"), "AW1 ER0 | AO0 R | T UW1");
+        assert!(arpabet("Or should we?").starts_with("AO0 R |"));
+        assert!(arpabet("Tea, or coffee?").contains("| AO0 R |"));
+        assert!(arpabet("Tea or coffee?").contains("| ER0 |"));
+
+        let mut lex = Lexicon::new();
+        lex.add_word("or", "OW0 R").unwrap();
+        lex.add_word("sinew", "S AY1 N UW").unwrap();
+        assert_eq!(build_plan("sinew or two", &lex).arpabet(), "S AY1 N UW0 | OW0 R | T UW1");
+        assert!(build_plan("hour or two", &lex).arpabet().contains("| OW0 R |"));
     }
 
     #[test]

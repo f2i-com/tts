@@ -1,6 +1,6 @@
 {
   "gender": "male",
-  "pitchHz": 104,
+  "pitchHz": 112,
   "tractLengthCm": 17.34,
   "speed": 0.96,
   "expressiveness": 1.7,
@@ -8,7 +8,8 @@
   "formants": [1,1,1,1.068,1.068],
   "crispness": 1.085,
   "openQuotient": 0.64,
-  "tractDetail": 0.45,
+  "tractDetail": 0.25,
+  "room": 0.28,
   "air": 0.21,
   "pitchCoupling": 0.52,
   "breathiness": 0.07,

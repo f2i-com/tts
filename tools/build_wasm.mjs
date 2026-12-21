@@ -239,6 +239,16 @@ export interface VoiceOptions {
   air?: number;
   /** 0..1 mix of the learned physical speech filter. Zero disables it. */
   tractDetail?: number;
+  /** 0..1 blends in up to 32% of the other trained speaker, retaining the chosen delivery style. */
+  neuralBlend?: number;
+  /** 0 original, 1 Cedar, 2 Ivy, 3 Kit, 4 Pippa, 5 Basil, 6 Mara. */
+  neuralCharacter?: number;
+  /** 0..1 strength of the selected neural timbre, default 1. */
+  neuralAmount?: number;
+  /** -1..1 from dark to bright upper harmonics in voiced neural speech. Default 0. */
+  neuralBrightness?: number;
+  /** -1..1 from light to full low harmonics in voiced neural speech. Default 0. */
+  neuralWeight?: number;
   closure?: number;
 }
 

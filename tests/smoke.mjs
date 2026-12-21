@@ -61,24 +61,47 @@ initSync(wasmBytes);
 
 const TEXT = "Hello! It is 3.5 degrees outside, isn't it?";
 const peak = (x) => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
-const medianPitch = (speech) => {
-  const x = speech.samples;
-  const sr = speech.sampleRate;
-  const win = Math.round(sr * 0.05);
-  let best = 0, bestE = 0;
-  for (let s = 0; s + 2 * win < x.length; s += win) {
-    let e = 0;
-    for (let i = 0; i < win; i++) e += x[s + i] ** 2;
-    if (e > bestE) { bestE = e; best = s; }
+// Estimate pitch directly from the audio. A single loud window can contain
+// a transition where two periods correlate better than one. Use a median
+// across voiced windows, taking the first strong local maximum in each.
+const medianPitch = ({ samples: x, sampleRate: sr }) => {
+  const win = Math.round(sr * 0.04), hop = Math.round(sr * 0.01);
+  const lo = Math.floor(sr / 400), hi = Math.ceil(sr / 60);
+  const score = new Float64Array(hi + 2), pitches = [];
+  for (let s = 0; s + win + hi < x.length; s += hop) {
+    let energy = 0;
+    for (let i = s; i < s + win; i++) energy += x[i] ** 2;
+    if (energy / win < 1e-4) continue;
+    let best = 0;
+    for (let lag = lo - 1; lag <= hi + 1; lag++) {
+      let dot = 0, power = 0;
+      for (let i = s; i < s + win; i++) {
+        dot += x[i] * x[i + lag];
+        power += x[i + lag] ** 2;
+      }
+      score[lag] = 2 * dot / (energy + power);
+      best = Math.max(best, score[lag]);
+    }
+    if (best < 0.6) continue;
+    for (let lag = lo; lag <= hi; lag++) {
+      if (score[lag] >= 0.9 * best && score[lag] > score[lag - 1] && score[lag] >= score[lag + 1]) {
+        pitches.push(sr / lag);
+        break;
+      }
+    }
   }
-  let lagBest = 0, cBest = -Infinity;
-  for (let lag = Math.floor(sr / 400); lag < Math.floor(sr / 60); lag++) {
-    let c = 0;
-    for (let i = 0; i < win; i++) c += x[best + i] * x[best + i + lag];
-    if (c > cBest) { cBest = c; lagBest = lag; }
-  }
-  return sr / lagBest;
+  pitches.sort((a, b) => a - b);
+  return pitches[pitches.length >> 1];
 };
+
+// A louder second harmonic must not make a twofold change disappear.
+for (const hz of [100, 200]) {
+  const samples = Float32Array.from({ length: 12000 }, (_, i) => {
+    const phase = 2 * Math.PI * hz * i / 24000;
+    return (0.25 * Math.sin(phase) + 0.45 * Math.sin(2 * phase)) * (0.2 + 0.8 * i / 12000);
+  });
+  assert.ok(Math.abs(medianPitch({ samples, sampleRate: 24000 }) - hz) < 1);
+}
 
 // --- voices -------------------------------------------------------------------------------
 const male = new TTS();
@@ -597,6 +620,10 @@ maleBase.free();
   assert.equal(ovVoice.hasOverlay(), false);
   for (const [file, limit] of [["neural.ttsn", 5_000_000]]) {
     const neuralBytes = fs.readFileSync(path.join(root, "overlays", file));
+    const timbres = fs.readFileSync(path.join(root, "src/neural/characters.bin"));
+    const flow = fs.readFileSync(path.join(root, "src/neural/flow.bin"));
+    assert.ok(neuralBytes.length + timbres.length + flow.length < limit,
+      "Neural weights including long-form predictors, timbres and SFX must fit under 5 MB");
     assert.equal(neuralBytes.readUInt32LE(4), 4);
     assert.ok(neuralBytes.length < limit, `${file} must fit in ${limit / 1e6} MB including sound effects`);
     const bank = neuralBytes.readUInt32LE(84);
@@ -613,21 +640,35 @@ maleBase.free();
     for (const gender of ["male", "female"]) {
       ovVoice.configure(gender);
       const { pitchHz } = ovVoice.settings;
-      const plain = ovVoice.speak("One.");
-      ovVoice.configure({ pitchHz: pitchHz * 2 ** (2 / 12) });
-      const raised = ovVoice.speak("One.");
-      assert.deepEqual(raised.words, plain.words);
-      assert.equal(raised.samples.length, plain.samples.length);
-      for (const estimate of [medianPitch, voicedMedianF0]) {
-        const shift = 12 * Math.log2(estimate(raised) / estimate(plain));
-        assert.ok(Math.abs(shift - 2) < 0.75, `${gender} ${estimate.name} shifted by ${shift} semitones`);
-      }
+      // This used to land on a window boundary and insert a full vocoder
+      // tail before "without", even though there is no punctuation there.
+      const passage = ovVoice.speak("Let me get this straight. You walked all the way to the station in the pouring rain, found out the trains weren't running and then walked back again without even thinking to call me?");
+      const join = passage.words.findIndex(w => w.word === "without");
+      assert.ok(join > 0);
+      const gap = passage.words[join].start - passage.words[join - 1].end;
+      assert.ok(gap >= -1e-6 && gap <= 0.06, `${gender} interrupted the phrase for ${gap} seconds`);
+      assert.equal(passage.words.at(-1).word, "me");
+      assert.equal(passage.acoustics.length / passage.acousticFields.length * 120, passage.samples.length);
+      const checkPitchShift = (phrase) => {
+        ovVoice.configure({ pitchHz });
+        const plain = ovVoice.speak(phrase);
+        ovVoice.configure({ pitchHz: pitchHz * 2 ** (2 / 12) });
+        const raised = ovVoice.speak(phrase);
+        assert.deepEqual(raised.words, plain.words);
+        assert.equal(raised.samples.length, plain.samples.length);
+        for (const estimate of [medianPitch, voicedMedianF0]) {
+          const shift = 12 * Math.log2(estimate(raised) / estimate(plain));
+          assert.ok(Math.abs(shift - 2) < 0.75, `${gender} ${estimate.name} shifted by ${shift} semitones in "${phrase}"`);
+        }
+        return raised;
+      };
 
       // Shape the neural voice at a non-default pitch. A change in the
       // displayed formants alone would leave the samples identical.
-      const preset = ovVoice.settings;
+      const raised = checkPitchShift("One.");
       const line = "The moon is bright tonight.";
-      const natural = ovVoice.speak(line);
+      const natural = checkPitchShift(line);
+      const preset = ovVoice.settings;
       // Compare F0 at every frame. The energy-based voicing threshold can
       // include different frames after the vowel spectrum changes.
       const pitchTrack = s => s.acoustics.filter((_, i) =>
@@ -650,6 +691,23 @@ maleBase.free();
       checkTract({ formants: preset.formants, vowels: { UW: [1, 1.14, 1] } });
       assert.deepEqual(ovVoice.speak("One.").samples, raised.samples, "only UW was changed");
       ovVoice.configure({ vowels: { UW: [1, 1, 1] } });
+      assert.deepEqual(ovVoice.speak(line).samples, natural.samples);
+      checkTract({ neuralCharacter: 6, neuralAmount: 1 });
+      ovVoice.configure({ neuralAmount: 0 });
+      assert.deepEqual(ovVoice.speak(line).samples, natural.samples);
+      checkTract({ neuralBrightness: 0.85 });
+      checkTract({ neuralBrightness: 0, neuralWeight: -0.6 });
+      ovVoice.configure({ neuralWeight: 0, neuralBlend: 1 });
+      const blended = ovVoice.speak(line);
+      assert.notDeepEqual(blended.samples, natural.samples);
+      assert.ok(blended.samples.every(s => Number.isFinite(s) && Math.abs(s) <= 1));
+      assert.equal(blended.words.length, natural.words.length);
+      assert.equal(blended.samples.length, blended.acoustics.length / blended.acousticFields.length * 120);
+      const clone = new TTS(JSON.parse(JSON.stringify(ovVoice.settings)));
+      clone.loadOverlay(neuralBytes);
+      assert.deepEqual(clone.speak(line).samples, blended.samples);
+      clone.free();
+      ovVoice.configure({ neuralCharacter: 0, neuralAmount: 1, neuralBlend: 0 });
       assert.deepEqual(ovVoice.speak(line).samples, natural.samples);
     }
     ovVoice.configure(originalVoice);

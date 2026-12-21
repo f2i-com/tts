@@ -734,7 +734,7 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
     if let Some(pulses) = pulses {
         excitation::retime(&pulses, samples);
     }
-    normalize(samples, rms_in);
+    normalize(samples, rms_in, false);
     // Each refiner sees the normalised, peak-limited output of its
     // predecessor, using the same physical controls. Only v5 adds emphasis.
     drop((h, sig, env, spec_re, spec_im, ola_num, ola_den));
@@ -747,19 +747,28 @@ pub fn apply(overlay: &VoiceOverlay, samples: &mut [f32], frames: &[Frame], stre
             } else {
                 refiner::steady(samples, frames, mix);
             }
-            normalize(samples, rms_in);
+            normalize(samples, rms_in, stage != 0);
         }
     }
 }
 
-fn normalize(samples: &mut [f32], rms_in: f32) {
+fn normalize(samples: &mut [f32], rms_in: f32, final_refiner: bool) {
     let orig_len = samples.len();
     let sum2 = samples.iter().map(|v| v * v).sum::<f32>();
     let rms_out = (sum2 / orig_len as f32).sqrt();
     if rms_out > 1e-5 {
         let scale = rms_in / rms_out;
         for s in samples.iter_mut() {
-            *s = (*s * scale).clamp(-0.98, 0.98);
+            let x = *s * scale;
+            // Keep the exact inputs the two refiners were trained on. At
+            // the v6 output, round peaks so adjacent samples above the
+            // ceiling don't all turn into the same value.
+            *s = if final_refiner && x.abs() > 0.9 {
+                let over = x.abs() - 0.9;
+                (0.9 + over / (1.0 + over / 0.08)).copysign(x)
+            } else {
+                x.clamp(-0.98, 0.98)
+            };
         }
     }
 }
@@ -900,6 +909,21 @@ mod tests {
             }
             data[offset..offset + 4].copy_from_slice(&0.5_f32.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn final_refiner_rounds_peaks_without_changing_quieter_samples() {
+        let mut samples = [-1.2, -1., -0.9, 0., 0.9, 1., 1.2];
+        let mut earlier = samples;
+        let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+        normalize(&mut earlier, rms, false);
+        normalize(&mut samples, rms, true);
+        assert_eq!(earlier[5..], [0.98, 0.98]);
+        assert_eq!(samples[2..5], [-0.9, 0., 0.9]);
+        assert!(samples.windows(2).all(|w| w[0] < w[1]));
+        assert!(samples[6] < 0.98);
+        assert_eq!(samples[0], -samples[6]);
+        assert_eq!(samples[1], -samples[5]);
     }
 
     #[test]

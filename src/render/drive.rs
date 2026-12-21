@@ -195,7 +195,7 @@ pub(super) fn apply(frames: &mut [Frame], motion: &mut [Motion], cfg: &VoiceConf
     if !fixed {
         phrase_balance(frames, motion, scale);
     }
-    frication(frames, motion, female, scale);
+    frication(frames, motion, female, scale, super::cadence::enabled(cfg));
     onset(frames, motion, scale);
     link_vowels(frames, motion, scale.min(1.));
 }
@@ -542,7 +542,7 @@ fn reinforce_glides(
 
 // Shape fricative airflow after the existing acoustic trajectory is
 // complete. Keep the public pitch, voicing and noise tracks unchanged.
-fn frication(frames: &mut [Frame], motion: &mut [Motion], female: bool, scale: f32) {
+fn frication(frames: &mut [Frame], motion: &mut [Motion], female: bool, scale: f32, linked: bool) {
     let mut end = 0;
     while end < frames.len() {
         let start = end;
@@ -564,6 +564,11 @@ fn frication(frames: &mut [Frame], motion: &mut [Motion], female: bool, scale: f
                 continue;
             }
             let prev = frames[start - 1].phone;
+            // The planner already linked /ð/ across these word boundaries.
+            if linked && frames[start - 1].word != frames[start].word
+                && matches!(prev, Ph::M | Ph::N | Ph::NG | Ph::D) {
+                continue;
+            }
             if prev.is_vowel() || matches!(prev, Ph::SIL | Ph::L | Ph::W | Ph::Y) {
                 continue;
             }
@@ -830,7 +835,7 @@ mod tests {
                     }
                     frames[9].phone = next;
                     let mut motion = vec![Motion::default(); 10];
-                    frication(&mut frames, &mut motion, female, 1.);
+                    frication(&mut frames, &mut motion, female, 1., false);
                     let early = motion[2].levels(&frames[2])[3];
                     let late = motion[6].levels(&frames[6])[3];
                     assert_eq!(early < late, next.is_vowel());
@@ -924,7 +929,7 @@ mod tests {
             frames[12].phone = Ph::AE;
             frames[12].av = 0.99;
             let mut motion = vec![Motion::default(); 13];
-            frication(&mut frames, &mut motion, false, 1.);
+            frication(&mut frames, &mut motion, false, 1., false);
             assert_eq!(motion[6].levels(&frames[6])[0] > 0., prev == Ph::S);
             assert_eq!(motion[11].frication, [0.; 4]);
             assert_eq!(motion[12].frication, [0.; 4]);

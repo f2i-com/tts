@@ -100,6 +100,10 @@ def colour(
 
     peak = sample(h)
     valley = (sample(h - hz[:, None] / 2) + sample(h + hz[:, None] / 2)) / 2
+    return harmonic_levels(h, peak, valley, level, confidence, ranges)
+
+
+def harmonic_levels(h, peak, valley, level, confidence, ranges):
     total = peak[:, :4].sum(1).clip(1e-8)
     harmonic = 10 * np.log10(peak[:, :8] / total[:, None] + 1e-5)
     bands, between = [], []
@@ -119,7 +123,7 @@ def colour(
     )
 
 
-def aligned_frames(job):
+def aligned_frames(job, analyse=windows):
     work, refs, key, cfg, timing, digest = job
     wav = refs / (key + ".wav")
     if hashlib.sha256(wav.read_bytes()).hexdigest() != digest:
@@ -147,8 +151,8 @@ def aligned_frames(job):
     if len(frames) < 3:
         return None
     female = cfg["gender"] == "female"
-    a = windows(wave, frames * HOP, female)
-    b = windows(ref, np.rint(mapped[frames] * RATE).astype(int), female)
+    a = analyse(wave, frames * HOP, female)
+    b = analyse(ref, np.rint(mapped[frames] * RATE).astype(int), female)
     good = (a[2] > 0.71) & (b[2] > 0.74) & (a[3] > -17) & (b[3] > -18)
     if good.sum() < 3:
         return None
