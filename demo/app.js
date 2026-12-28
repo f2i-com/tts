@@ -791,6 +791,20 @@ function insertMusicToken(token) {
   updateApiSnippet();
 }
 
+// The engine calls the selected voice just "male" or "female", which is also its name for a [male] or
+// [female] line. Those lines keep that preset's tract length, so the length tells them apart. The
+// selected voice's own lines are left without a name here, as they are in plain speech, and the page
+// shows whoever is selected.
+const GENERIC_TAG = /\[[^\]]*\b(?:male|man|m|female|woman|f)\b/i;
+function ownLines(speech, script = "") {
+  const { gender, tractLengthCm } = voice.settings;
+  const mixed = !script || GENERIC_TAG.test(script);
+  for (const seg of speech.segments || []) {
+    if (seg.voice === gender && (!mixed || Math.abs(seg.tractLengthCm - tractLengthCm) < 0.005)) seg.voice = "";
+  }
+  return speech;
+}
+
 function auditionSingleNote(note) {
   try {
     stopPlayback(true);
@@ -800,7 +814,7 @@ function auditionSingleNote(note) {
     const opts = partVoice && partVoice !== "current"
       ? { voice: partVoice, bpm: 125, score: `${note}:0.65=la` }
       : { bpm: 125, score: `${note}:0.65=la` };
-    const sp = voice.sing(opts);
+    const sp = ownLines(voice.sing(opts));
     if (sp && sp.samples.length) {
       lastSpeech = sp;
       buildAcousticCache(sp);
@@ -2908,7 +2922,7 @@ function startStageLoop() {
           sampled?.phone || "",
           anim.f0,
           anim.voicing,
-          sampled?.segVoice || "",
+          sampled?.segVoice || (lastSpeech.segments?.length ? baseLabel : ""),
           Boolean(sampled?.segSinging),
           sampled?.segSound || ""
         );
@@ -3220,7 +3234,7 @@ function auditionSound(id) {
   audioCtx.resume();
   let sp;
   try {
-    sp = voice.sound(id);
+    sp = ownLines(voice.sound(id));
   } catch (err) {
     $("status").textContent = `That sound could not be made: ${err.message || err}`;
     return;
@@ -3354,10 +3368,14 @@ async function synthesizeCurrentText(labelPrefix = "") {
   let speech;
   try {
     if (studioMode === "sing") {
-      speech = singSubView === "solo" ? voice.sing(songSettings()) : voice.singChorus(songSettings());
+      const song = songSettings();
+      speech = ownLines(singSubView === "solo" ? voice.sing(song) : voice.singChorus(song));
+      // A choir of one goes by the name of its part, so use the voice that sings it.
+      if (song.parts?.length === 1 && speech.segments?.length) speech.segments[0].voice = song.parts[0].voice || "";
     } else if (isScript()) {
-      speech = voice.speakScript($("text").value);
-      speech.source = $("text").value;
+      const source = $("text").value;
+      speech = ownLines(voice.speakScript(source), source);
+      speech.source = source;
     } else {
       $("stop").disabled = false;
       const source = $("text").value;
@@ -4075,7 +4093,7 @@ const controls = {
     const request = renderRequest;
     const script = /\[[a-zA-Z_/]/.test(text);
     const began = performance.now();
-    const speech = script ? voice.speakScript(text) : await voice.speakAsync(text);
+    const speech = script ? ownLines(voice.speakScript(text), text) : await voice.speakAsync(text);
     if (request !== renderRequest) return "";
     if (!speech.samples.length) return "there are no words in it.";
     reportRun(speech, performance.now() - began, !script);

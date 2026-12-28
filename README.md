@@ -91,6 +91,13 @@ These original 24 kHz WAVs and scores are from the v1.6.0 release, before the [l
 | **Female speech** | *"Good morning! Honestly, I can't believe how realistic a five megabyte voice model can sound right on your CPU. Shall we take a walk down to the bakery?"* | 8.47 s | **4.47** | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_female_5mb.wav) · [Repo](demo/audio/demo_female_5mb.wav) |
 | **Two-speaker dialogue + laughter** | Male & female conversation with inline `[chuckle]` and `[laugh]` vocal SFX | 16.96 s | — | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_dialogue_5mb.wav) · [Repo](demo/audio/demo_dialogue_5mb.wav) |
 
+### What's new in v1.9.1
+
+- The website now shows the character who is speaking when a line has a sound, a whisper or a song in it. Before, Pippa's giggle brought up June, and the name on the caption was "female".
+- Choir pictures no longer stay up while one person speaks from the photo.
+
+The engine, the models and the JavaScript API are the same as in v1.8.0.
+
 ### What's new in v1.9.0
 
 - [Speech-to-speech](https://tts.computer/#speech-to-speech) on the website: say a sentence, correct what [STT](https://github.com/f2i-com/stt) heard, and hear a character read it. Everything runs in the browser. [How it works](speech-demo/README.md).

@@ -312,11 +312,12 @@ function frame(info) {
     if (!calm.matches) triggerAvatarEmote(inPhoto.anim, "wave", 1900, now);
   }
 
-  // Everyone taking part
+  // Everyone taking part. The studio may be set to a choir while one person speaks from the photo.
+  const parts = playing && !speech.segments?.[at]?.singing ? null : info.parts;
   let faces = [];
-  if (info.parts) faces = info.parts.map((p) => (p === "current" ? chosen : faceFor(p) || chosen));
+  if (parts) faces = parts.map((p) => (p === "current" ? chosen : faceFor(p) || chosen));
   else if (speech?.segments && (playing || speech.segments.length > 1)) faces = speech.segments.map((s) => faceFor(s.voice, s.voice ? s.gender : "", s.pitchHz) || chosen);
-  showCast([...new Set(faces)], playing ? (info.parts ? "" : who) : "");
+  showCast([...new Set(faces)], playing ? (parts ? "" : who) : "");
 
   if (!photo.box) return;
   const speaking = playing && info.playing ? who : "";
