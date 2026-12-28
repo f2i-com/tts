@@ -2,6 +2,11 @@ import init, { TTS, encodeWav } from "../pkg/tts.js";
 
 const $ = (id) => document.getElementById(id);
 
+// tts.computer draws the speakers as characters and shares this page's engine with its
+// speech-to-speech demo. site/cast.js sets this before the studio starts. Everywhere else,
+// including the offline players, it is missing and the studio draws its own face.
+const site = globalThis.ttsSite ?? null;
+
 // Keep only URLs here. Fetch the model when selected.
 const NEURAL_MODELS = {
   neural: { url: "../overlays/neural.ttsn", name: "neural" },
@@ -149,6 +154,9 @@ const NEURAL_CHARACTERS = [
   ["Nell", "Bright", { gender: "female", pitchHz: 214, tractLengthCm: 13.7, speed: 0.94, expressiveness: 1.19,
     neuralBlend: 0.08, neuralBrightness: 0.32, neuralWeight: -0.34, neuralCharacter: 4, neuralAmount: 1,
     pauses: 1.05, room: 0.3 }],
+  ["Alice", "Dry", { gender: "female", pitchHz: 154, tractLengthCm: 15.6, speed: 0.9, expressiveness: 0.78,
+    neuralBlend: 0.86, neuralBrightness: -0.12, neuralWeight: 0.6, neuralCharacter: 0, neuralAmount: 1,
+    pauses: 1.1, room: 0.28 }],
 ];
 
 // Index order follows the trained resonance table in the neural overlay.
@@ -243,7 +251,7 @@ const PRESET_META = {
 };
 
 // Lettering drawn on the plates (the same faces the page uses).
-const UI_FONT = 'Bahnschrift, "DIN Alternate", "Avenir Next", "Segoe UI", system-ui, sans-serif';
+const UI_FONT = '"Mona Sans", Bahnschrift, "DIN Alternate", "Avenir Next", "Segoe UI", system-ui, sans-serif';
 const IPA_FONT = '"Charis SIL", "Doulos SIL", "Gentium Plus", Cambria, "Palatino Linotype", "Times New Roman", serif';
 
 // Plate palette: film base, bone and soft tissue as a radiograph shows them, and three
@@ -268,7 +276,7 @@ function pitchPosition(hz) {
 function voiceCardHtml(name, notes, pitchHz) {
   const meta = notes.map((n) => `<span>${n}</span>`).join("");
   const marker = pitchHz ? `<span class="vc-pitch" style="--p:${pitchPosition(pitchHz).toFixed(3)}" title="Pitch setting ${Math.round(pitchHz)} Hz"></span>` : "";
-  return `<span class="vc-name">${name}</span><span class="vc-meta">${meta}</span>${marker}`;
+  return `${site?.portrait(name) ?? ""}<span class="vc-name">${name}</span><span class="vc-meta">${meta}</span>${marker}`;
 }
 
 // Base acoustic positions (normalized 0..1 in F2 front->back and F1 close->open) & carrier words for the 16 vowels
@@ -386,7 +394,7 @@ function cycleTheme() {
   const t = THEMES[themeIdx];
   if (t === "auto") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.setAttribute("data-theme", t);
-  $("themeBtn").textContent = `Theme: ${t}`;
+  $("themeBtn").textContent = `Theme: ${t[0].toUpperCase()}${t.slice(1)}`;
   drawVowelSpace();
 }
 
@@ -786,7 +794,7 @@ function insertMusicToken(token) {
 function auditionSingleNote(note) {
   try {
     stopPlayback(true);
-    audioCtx ??= new AudioContext();
+    audioCtx ??= site?.audio() ?? new AudioContext();
     audioCtx.resume();
     const partVoice = singSubView === "chorus" ? focusedNotesInput?.part?.voice : "current";
     const opts = partVoice && partVoice !== "current"
@@ -1015,6 +1023,7 @@ function updateModel() {
 
 function syncDesigner() {
   const active = studioMode !== "sing" && $("overlaySelect").value === "neural" && voice.hasOverlay();
+  site?.changed?.();
   const settings = voice.settings;
   const neural = active && !settings.whisper;
   updateDeviceBadge();
@@ -2831,7 +2840,7 @@ function drawMidsagittalTract(ctx, x0, y0, boxW, boxH) {
 
 function renderVocalTract(_unusedSlice = null, nowMs = performance.now()) {
   const canvas = $("tractCanvas");
-  if (!canvas) return;
+  if (!canvas || (site && animMode === "face")) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = Math.max(260, Math.floor(canvas.clientWidth * dpr));
   const h = Math.max(170, Math.floor(canvas.clientHeight * dpr));
@@ -2850,7 +2859,7 @@ function renderVocalTract(_unusedSlice = null, nowMs = performance.now()) {
 
   if (animMode === "face") {
     drawExpressiveFace(ctx, 0, 0, w, h, nowMs);
-  } else if (animMode === "tract") {
+  } else if (animMode === "tract" || site) {
     drawMidsagittalTract(ctx, 0, 0, w, h);
   } else {
     const leftW = Math.floor(w * 0.44);
@@ -2913,6 +2922,11 @@ function startStageLoop() {
         stepStagePhysics(nowMs, null);
         updateLiveBadges("", "", "", 0, 0);
       }
+      site?.frame({
+        speech: lastSpeech, t: activeT, now: nowMs, playing: isPlaying, view: animMode, label: baseLabel,
+        card: trainedNames[activeCardId] || activeCardId, settings: () => voice.settings,
+        parts: studioMode === "sing" && singSubView === "chorus" ? chorusPartsState.filter((p) => p.active).map((p) => p.voice) : null,
+      });
       renderVocalTract(null, nowMs);
     }
     rafId = requestAnimationFrame(frame);
@@ -3168,7 +3182,7 @@ function stopPlayback(clearCompare = true) {
 async function previewShortPhrase(phrase) {
   stopPlayback(true);
   clearStickySegment();
-  audioCtx ??= new AudioContext();
+  audioCtx ??= site?.audio() ?? new AudioContext();
   audioCtx.resume();
   const request = renderRequest;
   let sp;
@@ -3202,7 +3216,7 @@ const SOUND_QUICK = ["laugh", "chuckle", "giggle", "sigh", "gasp", "hmm", "cough
 function auditionSound(id) {
   stopPlayback(true);
   clearStickySegment();
-  audioCtx ??= new AudioContext();
+  audioCtx ??= site?.audio() ?? new AudioContext();
   audioCtx.resume();
   let sp;
   try {
@@ -3291,9 +3305,10 @@ function renderTranscriptWords(speech) {
 
 function playBufferFrom(speech, offsetSec = 0) {
   stopPlayback(false);
-  audioCtx ??= new AudioContext();
+  audioCtx ??= site?.audio() ?? new AudioContext();
   audioCtx.resume();
   if (!speech || speech.samples.length === 0) return;
+  site?.playing?.();
 
   const clampedOffset = Math.max(0, Math.min(Math.max(0, speech.duration - 0.02), offsetSec));
   const buffer = audioCtx.createBuffer(1, speech.samples.length, speech.sampleRate);
@@ -3321,9 +3336,17 @@ function playBufferFrom(speech, offsetSec = 0) {
       playBufferFrom(speech, 0);
       return;
     }
+    site?.finished();
     stopPlayback();
   };
 }
+
+// Timings for "On this device". Scripts, songs and whispers always use the processor.
+function reportRun(speech, inferenceMs, plain) {
+  const backend = plain && !voice.settings.whisper ? voice.backend : "cpu";
+  site?.ran?.({ inferenceMs, audioSeconds: speech.samples.length / speech.sampleRate, backend, memory: engineMemory() });
+}
+const engineMemory = () => engine?.exports?.memory.buffer.byteLength ?? null;
 
 async function synthesizeCurrentText(labelPrefix = "") {
   const request = renderRequest;
@@ -3334,9 +3357,12 @@ async function synthesizeCurrentText(labelPrefix = "") {
       speech = singSubView === "solo" ? voice.sing(songSettings()) : voice.singChorus(songSettings());
     } else if (isScript()) {
       speech = voice.speakScript($("text").value);
+      speech.source = $("text").value;
     } else {
       $("stop").disabled = false;
-      speech = await voice.speakAsync($("text").value);
+      const source = $("text").value;
+      speech = await voice.speakAsync(source);
+      speech.source = source;
       if (request !== renderRequest) return null;
       $("stop").disabled = true;
     }
@@ -3348,6 +3374,7 @@ async function synthesizeCurrentText(labelPrefix = "") {
   }
   const ms = Math.max(0.2, performance.now() - t0);
   lastSpeech = speech;
+  reportRun(speech, ms, studioMode === "speech" && !isScript());
 
   if (speech.samples.length === 0) {
     $("status").textContent = "Nothing to say yet. Type some words first.";
@@ -3394,7 +3421,7 @@ async function speak(offsetSec = 0) {
   if ($("speak").disabled) return;
   clearTimeout(autoSpeakTimer);
   stopPlayback(true);
-  audioCtx ??= new AudioContext();
+  audioCtx ??= site?.audio() ?? new AudioContext();
   audioCtx.resume();
   const speech = await synthesizeCurrentText();
   if (speech) playBufferFrom(speech, offsetSec);
@@ -3473,8 +3500,10 @@ function renderTaughtWords() {
 // ============================================================================
 // Main initialization
 // ============================================================================
+let engine = null;
 async function main() {
-  await init();
+  const started = performance.now();
+  engine = await init();
   voice = new TTS("male");
   baseSettingsSnapshot = structuredCloneSettings(voice.settings);
 
@@ -3526,6 +3555,7 @@ async function main() {
     syncControls("male");
   }
   await loadOverlay();
+  site?.loaded?.({ totalMs: performance.now() - started, backend: voice.backend, memory: engineMemory() });
   if (trained.some(r => r.status === "rejected")) {
     $("profileStatus").textContent = "Some trained settings could not load. Select a voice to retry.";
   }
@@ -3589,7 +3619,9 @@ async function main() {
   };
 
   // Pre-render visual plot of default greeting without playing audio yet
+  const drawing = performance.now();
   const initialSpeech = await voice.speakAsync($("text").value);
+  if (initialSpeech.samples.length) reportRun(initialSpeech, performance.now() - drawing, true);
   if (initialSpeech.samples.length > 0) {
     lastSpeech = initialSpeech;
     $("download").disabled = false;
@@ -3603,6 +3635,7 @@ async function main() {
   // Stage animation view switcher (Split / Face / X-Ray)
   const setAnimMode = (mode, label) => {
     animMode = mode;
+    document.querySelector(".stage-plate").dataset.view = mode;
     $("animSplitBtn").classList.toggle("active", mode === "split");
     $("animFaceBtn").classList.toggle("active", mode === "face");
     $("animTractBtn").classList.toggle("active", mode === "tract");
@@ -3790,6 +3823,7 @@ async function main() {
     selection++;
     const idx = ++pinnedVoiceCounter;
     const id = `voice_${idx}`;
+    site?.pin(id, trainedNames[activeCardId] || activeCardId);
     const label = name || `Voice ${idx}`;
     const saved = voice.registerVoice(id, voice.settings);
     $("pinnedVoicesWrap").hidden = false;
@@ -4017,9 +4051,64 @@ async function main() {
   $("modKey").textContent = IS_MAC ? "⌘" : "Ctrl";
   $("status").textContent = readyText();
   document.documentElement.dataset.ready = "1";
+  site?.connect(controls);
 }
 
+// What the page around the studio may ask of it.
+const controls = {
+  /** The character chosen in the studio, or an empty string for any other voice. */
+  get speaker() { return trainedNames[activeCardId] || ""; },
+  /** The neural model once it has been downloaded, so nothing needs to fetch it again. */
+  get model() { return overlayCache.neural ?? null; },
+  stop: () => stopPlayback(true),
+  // Speaks for the photo at the top. The text box in the studio is left as it is.
+  async say({ card, text }) {
+    clearTimeout(autoSpeakTimer);
+    stopPlayback(true);
+    audioCtx ??= site.audio();
+    if (card && card !== activeCardId) {
+      document.querySelector(`.voice-card[data-card-id="${card}"]`)?.click();
+      for (let i = 0; i < 80 && activeCardId !== card; i++) await new Promise((r) => setTimeout(r, 25));
+      clearTimeout(autoSpeakTimer);
+    }
+    clearStickySegment();
+    const request = renderRequest;
+    const script = /\[[a-zA-Z_/]/.test(text);
+    const began = performance.now();
+    const speech = script ? voice.speakScript(text) : await voice.speakAsync(text);
+    if (request !== renderRequest) return "";
+    if (!speech.samples.length) return "there are no words in it.";
+    reportRun(speech, performance.now() - began, !script);
+    speech.source = text;
+    lastSpeech = speech;
+    renderTranscriptWords(speech);
+    buildAcousticCache(speech);
+    $("ipa").classList.remove("arpa");
+    $("ipa").textContent = speech.ipa;
+    $("status").textContent = readyText();
+    playBufferFrom(speech, 0);
+    return "";
+  },
+  // Puts an example from further down the page in the studio, and plays it.
+  open(text, mode) {
+    stopPlayback(true);
+    if (mode === "sing") {
+      setStudioMode("sing");
+      setSingSubView("raw");
+      $("rawScoreInput").value = text;
+    } else {
+      setStudioMode("script");
+      $("text").value = text;
+      for (const c of $("promptChips").children) c.classList.remove("active");
+    }
+    updateLivePhonetics();
+    updateApiSnippet();
+    site.toStage().then(() => speak(0));
+  },
+};
+
 main().catch((err) => {
+  site?.failed?.();
   $("status").textContent = `The synthesizer could not start: ${err.message}`;
   console.error(err);
 });

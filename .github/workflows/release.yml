@@ -37,6 +37,7 @@ jobs:
           python3 tools/pack_neural.py --speech-only overlays/neural.ttsn pkg/neural-speech.ttsn
           node tests/smoke.mjs
           node tests/webgpu.mjs
+          npm run test:demo
           (cd dist && zip -r ../tts-demo-site.zip .)
 
       - name: Publish GitHub Release

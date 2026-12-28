@@ -1,0 +1,63 @@
+tts.computer
+Copyright 2026 Website Live Pty Ltd
+
+TTS, the speech engine and its voices
+  Copyright 2026 f2i.com. Apache License 2.0. https://github.com/f2i-com/tts
+
+The avatars
+  From bot.computer. Copyright 2026 f2i.com. Apache License 2.0. https://github.com/f2i-com/bot
+  The 3D avatar meshes, rig, and movements are adapted from the gfxx anime studio by f2i.com,
+  distributed under the Apache License, Version 2.0.
+  Changes made here: seven of the thirteen characters are new designs made with the same avatar
+  maker, and some of the original six have a different resting expression.
+
+STT, the speech recognition engine in the speech-to-speech demo
+  Copyright 2026 f2i.com. Apache License 2.0. https://github.com/f2i-com/stt
+  Its speech model is a compressed conversion of NVIDIA's stt_en_conformer_ctc_small, CC BY 4.0,
+  and its word list is filtered from david47k's top-english-wordlists, CC BY 3.0. The sources and
+  changes are in the companion folder, in model-credits.md.
+
+Sample recording in the speech-to-speech demo
+  LibriSpeech test-clean 61-70968-0048, by Vassil Panayotov, CC BY 4.0. Details are in the
+  speech-demo folder, in sample-credits.md.
+
+The Apache License 2.0 is in LICENSE.txt.
+
+CMU Pronouncing Dictionary
+  The engine's pronunciations are derived from it. BSD 2-Clause.
+
+  Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without modification, are permitted
+  provided that the following conditions are met:
+
+  1. Redistributions of source code must retain the above copyright notice, this list of
+     conditions and the following disclaimer. The contents of this file are deemed to be source
+     code.
+
+  2. Redistributions in binary form must reproduce the above copyright notice, this list of
+     conditions and the following disclaimer in the documentation and/or other materials provided
+     with the distribution.
+
+  This work was supported in part by funding from the Defense Advanced Research Projects Agency,
+  the Office of Naval Research and the National Science Foundation of the United States of
+  America, and by member companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+  the contributions of many volunteers to the expansion and improvement of this dictionary.
+
+  THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND ANY EXPRESSED OR IMPLIED
+  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+  FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY NOR ITS
+  EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+  IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+CMU ARCTIC speech databases
+  The profiles arctic_*.json are measurements (pitch, vocal tract length and formant settings)
+  taken from the CMU ARCTIC databases by the Language Technologies Institute at Carnegie Mellon
+  University, http://festvox.org/cmu_arctic/. No recordings are included.
+
+Mona Sans
+  Copyright 2022 The Mona Sans Project Authors, https://github.com/github/mona-sans, with
+  Reserved Font Name "Mona". SIL Open Font License 1.1, in fonts/OFL.txt.

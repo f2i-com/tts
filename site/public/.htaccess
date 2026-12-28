@@ -1,0 +1,75 @@
+Options -Indexes
+ErrorDocument 404 /404.html
+
+<IfModule mod_mime.c>
+  AddType application/wasm .wasm
+  AddType text/javascript .js .mjs
+  AddType application/octet-stream .ttsn .ttso
+  AddType image/svg+xml .svg
+  AddType image/webp .webp
+  AddType font/woff2 .woff2
+  # .br means Brotli here, not the Breton language.
+  RemoveLanguage .br
+  # The TypeScript descriptions are text, not video.
+  AddType text/plain .ts .mts
+</IfModule>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # On tts.computer, one address: no index.html, no www, always https.
+  # Other addresses and subfolders are left alone, so the site can be tried anywhere.
+  RewriteCond %{HTTP_HOST} ^(www\.)?tts\.computer$ [NC]
+  RewriteCond %{THE_REQUEST} \s/+index\.html[\s?]
+  RewriteRule ^ https://tts.computer/ [R=301,L]
+  RewriteCond %{HTTP_HOST} ^(www\.)?tts\.computer$ [NC]
+  RewriteCond %{HTTP_HOST} ^www\. [NC,OR]
+  RewriteCond %{HTTP:X-Forwarded-Proto} ^http$ [NC]
+  RewriteRule ^ https://tts.computer%{REQUEST_URI} [R=301,L,NE]
+
+  # Send the smaller .wasm.br files when the browser can read them.
+  <IfModule mod_headers.c>
+    RewriteCond %{HTTP:Accept-Encoding} \bbr\b
+    RewriteCond %{REQUEST_FILENAME}.br -f
+    RewriteRule ^(tts\.wasm|companion/[\w.-]+/stt\.wasm)$ $1.br [L,E=no-gzip:1]
+  </IfModule>
+</IfModule>
+
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/css text/javascript application/javascript application/json image/svg+xml application/xml text/xml text/plain
+</IfModule>
+
+<IfModule mod_headers.c>
+  # Check for a newer copy each time, so the page, code and voices stay in step.
+  Header set Cache-Control "no-cache"
+  <FilesMatch "\.(jpg|png|svg|webp|ttsn|ttso)$">
+    Header set Cache-Control "public, max-age=86400"
+  </FilesMatch>
+  <FilesMatch "\.woff2$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+  # These folders have a version in their names, so what's inside never changes.
+  <If "%{REQUEST_URI} =~ m#/(speech-demo|companion)/[^/]+/#">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </If>
+  <FilesMatch "\.wasm(\.br)?$">
+    Header merge Vary "Accept-Encoding"
+  </FilesMatch>
+  <FilesMatch "\.wasm\.br$">
+    ForceType application/wasm
+    Header set Content-Encoding "br"
+  </FilesMatch>
+  # Other sites may load the engine and voices from here, as the TTS release sets out.
+  <FilesMatch "^(tts\.js|webgpu\.mjs|tts\.wasm(\.br)?|.+\.tts[no])$">
+    Header set Access-Control-Allow-Origin "*"
+  </FilesMatch>
+
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "DENY"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set Permissions-Policy "microphone=(self), camera=(), geolocation=()"
+  # The microphone is only for the speech-to-speech demo, which asks after Record is pressed.
+  # The page can only fetch from this site, and from GitHub for the optional large dictionary.
+  # The studio sets a few positions with style attributes, so those are allowed.
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://raw.githubusercontent.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+</IfModule>

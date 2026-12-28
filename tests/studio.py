@@ -175,10 +175,10 @@ def check_designer(page, url, *, offline=False):
             page.click("#resetVoiceBtn")
             assert download() == original
         starters = set()
-        for name in ("Rowan", "Theo", "June", "Nell"):
+        for name in ("Rowan", "Theo", "June", "Nell", "Alice"):
             page.click(f'[data-card-id="neural:{name}"]')
             starters.add(download())
-        assert len(starters) == 4 and original not in starters
+        assert len(starters) == 5 and original not in starters
         models = [urlsplit(r).path for r in requests if "/overlays/" in urlsplit(r).path]
         assert len(models) == 1 and models[0].endswith("/overlays/neural.ttsn"), models
 

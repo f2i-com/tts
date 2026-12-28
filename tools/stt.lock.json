@@ -1,0 +1,50 @@
+{
+  "name": "stt",
+  "repository": "https://github.com/f2i-com/stt",
+  "version": "1.2.0",
+  "tag": "v1.2.0",
+  "license": "Apache-2.0. The speech model inside stt.wasm is CC BY 4.0 and the word list is CC BY 3.0, with credits in model-credits.md",
+  "modelBytes": 10476296,
+  "files": [
+    {
+      "role": "wasm",
+      "name": "stt.wasm",
+      "local": "pkg/stt.wasm",
+      "url": "https://github.com/f2i-com/stt/releases/download/v1.2.0/stt.wasm",
+      "bytes": 11951486,
+      "sha256": "54bfab8cc159d5ad89dfc88868a6fc689de0107c73fb24ef49e4edda34776f4b"
+    },
+    {
+      "role": "wasm-br",
+      "name": "stt.wasm.br",
+      "local": "pkg/stt.wasm.br",
+      "url": "https://github.com/f2i-com/stt/releases/download/v1.2.0/stt.wasm.br",
+      "bytes": 11409810,
+      "sha256": "2d462c82f392ec22a26f401f4df3965340dac263341dfbaee3966db113af52a0"
+    },
+    {
+      "role": "sdk",
+      "name": "stt.js",
+      "local": "pkg/stt.js",
+      "url": "https://github.com/f2i-com/stt/releases/download/v1.2.0/stt.js",
+      "bytes": 54676,
+      "sha256": "c69d88268023dbea1f07aa1e8df2d031bcc72b29757ea83087b4e4283cee1211"
+    },
+    {
+      "role": "notice",
+      "name": "model-credits.md",
+      "local": "models/README.md",
+      "url": "https://raw.githubusercontent.com/f2i-com/stt/v1.2.0/models/README.md",
+      "bytes": 13543,
+      "sha256": "8145fc26ea81b8eec5878c6c58ffd9a3336ef10e23cc2e2c395e427ec3a6b4a8"
+    },
+    {
+      "role": "notice",
+      "name": "LICENSE.txt",
+      "local": "LICENSE",
+      "url": "https://raw.githubusercontent.com/f2i-com/stt/d0c617ba046aaaffc77d89b4a4068b23a5301d75/LICENSE",
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    }
+  ]
+}

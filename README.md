@@ -91,6 +91,15 @@ These original 24 kHz WAVs and scores are from the v1.6.0 release, before the [l
 | **Female speech** | *"Good morning! Honestly, I can't believe how realistic a five megabyte voice model can sound right on your CPU. Shall we take a walk down to the bakery?"* | 8.47 s | **4.47** | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_female_5mb.wav) · [Repo](demo/audio/demo_female_5mb.wav) |
 | **Two-speaker dialogue + laughter** | Male & female conversation with inline `[chuckle]` and `[laugh]` vocal SFX | 16.96 s | — | [WAV (Release)](https://github.com/f2i-com/tts/releases/download/v1.6.0/demo_dialogue_5mb.wav) · [Repo](demo/audio/demo_dialogue_5mb.wav) |
 
+### What's new in v1.9.0
+
+- [Speech-to-speech](https://tts.computer/#speech-to-speech) on the website: say a sentence, correct what [STT](https://github.com/f2i-com/stt) heard, and hear a character read it. Everything runs in the browser. [How it works](speech-demo/README.md).
+- Alice joins the neural characters, with a low, warm voice and a dry delivery. She is a preset for the shared model. Use `[alice]` in Dialogue.
+- "On this device" in Voice Studio shows where speech ran, how long it took, and what was downloaded.
+- The sources of [tts.computer](https://tts.computer/) are now in this repository, and `tts-demo-site.zip` is the whole website.
+
+The engine, the models and the JavaScript API are the same as in v1.8.0.
+
 ### What's new in v1.8.0
 
 Voice Studio now tries [WebGPU for neural speech](#webgpu-neural-speech) by default. The device badge shows where your speech runs. Select **CPU only** to keep graphics memory free. The new asynchronous renderer preserves word and viseme timings and retries a failed request on CPU. Existing synchronous code still runs on CPU.
@@ -223,6 +232,12 @@ fs.writeFileSync("hello.wav", voice.speakWav("Hello from Node!"));
 *(Or without `tts.js` in Node: `const { instance: { exports: w } } = await WebAssembly.instantiate(fs.readFileSync("./tts.wasm"));` and unpack `tts_glue_ptr` / `tts_glue_len` identically to Option 1.)*
 
 ---
+
+## The website and its speech-to-speech demo
+
+`npm run build` makes the whole of [tts.computer](https://tts.computer/) in `dist/`, and `npm run build:site` makes it again without rebuilding the engine. Upload the folder to any static host, at the root or in a subfolder, and serve it over HTTPS. The page's own sources are in `site/`, and Voice Studio is in `demo/`.
+
+The site includes a [speech-to-speech demo](https://tts.computer/#speech-to-speech). It records a sentence, shows what [STT](https://github.com/f2i-com/stt) heard, and reads the corrected words in one of the thirteen voices. This is transcription followed by synthesis, all in the browser. The first build downloads the pinned STT release and checks it. [How the demo works, how to update STT, and how to test both projects together](speech-demo/README.md).
 
 ## Qwen-trained vocal tract
 
@@ -1473,7 +1488,7 @@ Pass the bytes from [the neural model](overlays/neural.ttsn) (`4.74 MiB` / `4.97
 
 Run `npm run build`, then open **`pkg/neural.html`** directly from disk. The standalone page includes the player, engine, voice presets, and the neural model, so the full page is about 8.03 MB. It works offline. The [hosted Studio](https://tts.computer/) also starts in neural mode. The offline site bundle includes both models so you can switch without a network connection.
 
-1. Choose Rowan, Theo, June or Nell under **Neural characters**, or start with any of the eight voices.
+1. Choose Rowan, Theo, June, Nell or Alice under **Neural characters**, or start with any of the eight voices. These five are presets for the shared model, not separately trained speakers.
 2. Choose a **Timbre**, then adjust its strength, speaker blend, brightness and vocal weight. Use **Hear each change** to compare the same sentence as you edit. Pitch, speed, expression and tract length also work in neural speech.
 3. Enter a name and select **Pin voice**. In **Dialogue**, click the name to insert its tag, such as `[voice_1]`. A pin lasts for this session. Use **Save setup** to keep the selected character and model choice. **Load JSON** restores it. A setup stores settings only.
 
@@ -1486,7 +1501,7 @@ Try [The Last Train](demo/audio/The-Last-Train-Neural.mp3) in Dialogue.
 [nell] Look at the window. Somebody is waving at us.
 ```
 
-The Studio registers the four tags above. In the JavaScript API, register your own names on the same instance. One model handles the entire script.
+The Studio registers the four tags above, and `[alice]`. In the JavaScript API, register your own names on the same instance. One model handles the entire script.
 
 ```js
 import init, { TTS } from "./tts.js";
